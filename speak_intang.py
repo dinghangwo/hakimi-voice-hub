@@ -20,6 +20,7 @@ BASE_DIR = Path(__file__).resolve().parent
 STATE_FILE = BASE_DIR / "state.json"
 PID_FILE = BASE_DIR / "speaker.pid"
 STOP_FLAG = BASE_DIR / "stop.flag"
+USER_SPEAKING_FLAG = BASE_DIR / "user_speaking.flag"
 LAST_SPOKEN_FILE = BASE_DIR / "last_spoken.json"
 LOG_FILE = BASE_DIR / "voice_chat.log"
 
@@ -936,6 +937,41 @@ def save_pcm_to_wav(pcm: bytes, wav_path: str, sample_rate: int = 24000) -> None
         wf.writeframes(pcm)
 
 
+def set_user_speaking_flag(active: bool) -> None:
+    try:
+        if active:
+            USER_SPEAKING_FLAG.write_text(f"{time.time():.3f}", encoding="utf-8")
+        else:
+            USER_SPEAKING_FLAG.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def is_user_speaking(max_age_sec: float = 6.0) -> bool:
+    try:
+        if not USER_SPEAKING_FLAG.exists():
+            return False
+        ts = float(USER_SPEAKING_FLAG.read_text(encoding="utf-8").strip())
+        return (time.time() - ts) < max_age_sec
+    except Exception:
+        return False
+
+
+def wait_while_user_speaking(max_wait_sec: float = 180.0, stop_flag: Path | None = None) -> bool:
+    """Wait politely while the user is speaking so background TTS never interrupts or wipes mic input."""
+    if not is_user_speaking():
+        return True
+    log("TTS yielding: user is currently speaking, waiting to finish...")
+    deadline = time.time() + max_wait_sec
+    while time.time() < deadline and is_user_speaking():
+        if STOP_FLAG.exists() or (stop_flag is not None and stop_flag.exists()):
+            return False
+        time.sleep(0.25)
+    if STOP_FLAG.exists() or (stop_flag is not None and stop_flag.exists()):
+        return False
+    return True
+
+
 def speak_text(
     text: str,
     force: bool = False,
@@ -968,6 +1004,9 @@ def speak_text(
     is_s6 = keyword.lower() == str(state.get("dsh_device_keyword", "S6")).lower()
     ch_name = "s6" if is_s6 else "intang"
     ch_pid_file, ch_stop_flag = channel_files(ch_name)
+
+    if not force and not wait_while_user_speaking(stop_flag=ch_stop_flag):
+        return
 
     stop_speaking(ch_name)
     try:
@@ -1118,6 +1157,9 @@ def read_latest_assistant_reply(transcript_path: str, final_only: bool = False) 
 
 
 def speak_from_transcript(transcript_path: str, conversation_id: str = "") -> None:
+    if not wait_while_user_speaking():
+        return
+
     last_spoken = {}
     try:
         if LAST_SPOKEN_FILE.exists():
@@ -1128,13 +1170,23 @@ def speak_from_transcript(transcript_path: str, conversation_id: str = "") -> No
     prev_key = last_spoken.get(conversation_id or transcript_path, -1)
     step_idx, content = -1, ""
     for _ in range(10):
-        step_idx, content = read_latest_assistant_reply(transcript_path)
+        step_idx, content = read_latest_assistant_reply(transcript_path, final_only=True)
         if content and step_idx > prev_key:
             break
         time.sleep(0.15)
 
     if not content or step_idx <= prev_key:
         return
+
+    # Re-check in case voice_chat_bar watcher already claimed this step while we waited
+    try:
+        if LAST_SPOKEN_FILE.exists():
+            latest_map = json.loads(LAST_SPOKEN_FILE.read_text(encoding="utf-8"))
+            if step_idx <= int(latest_map.get(conversation_id or transcript_path, -1)):
+                return
+            last_spoken = latest_map
+    except Exception:
+        pass
 
     last_spoken[conversation_id or transcript_path] = step_idx
     try:

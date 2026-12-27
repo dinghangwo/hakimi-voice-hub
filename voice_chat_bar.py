@@ -57,6 +57,7 @@ from speak_intang import (
     resolve_dub_lang,
     resolve_voice,
     save_state,
+    set_user_speaking_flag,
     stop_speaking,
 )
 
@@ -1484,8 +1485,17 @@ class ContinuousMicListener:
                         if nbytes > 0:
                             pcm = b.raw[:nbytes]
                             if blocked or in_cooldown:
-                                if in_speech and self.on_speech_activity:
-                                    self.on_speech_activity(None)
+                                if in_speech:
+                                    # Never silently throw away speech already spoken before TTS started!
+                                    if len(utt_chunks) >= 6:
+                                        payload = b"".join(utt_chunks)
+                                        if len(payload) >= 12800:
+                                            try:
+                                                self.on_utterance(payload, True)
+                                            except TypeError:
+                                                self.on_utterance(payload)
+                                    if self.on_speech_activity:
+                                        self.on_speech_activity(None)
                                 in_speech = False
                                 utt_chunks.clear()
                                 preroll.clear()
@@ -2520,8 +2530,11 @@ class DualVoiceHubApp:
     def _on_speech_activity(self, elapsed_sec: float | None) -> None:
         if elapsed_sec is None:
             self._user_speaking = False
+            if not self.recording:
+                set_user_speaking_flag(False)
             return
         self._user_speaking = True
+        set_user_speaking_flag(True)
         if self._is_active_chat_window() or self.lock_agent:
             self._extend_active_window()
             sec_i = max(1, int(elapsed_sec))
@@ -3272,7 +3285,13 @@ class DualVoiceHubApp:
         """Speaks replies from the real desktop Antigravity Agent out of IN糖."""
         while self.running:
             try:
-                if self.tts_enabled_var.get() and BRAIN_DIR.exists():
+                if (
+                    self.tts_enabled_var.get()
+                    and BRAIN_DIR.exists()
+                    and not self._user_speaking
+                    and not self.recording
+                    and not self.transcribing
+                ):
                     newest = None
                     newest_mtime = 0.0
                     for tpath in BRAIN_DIR.glob("*/.system_generated/logs/transcript.jsonl"):
@@ -3465,20 +3484,22 @@ class DualVoiceHubApp:
                 return True
         return False
 
-    def _on_listener_utterance(self, pcm: bytes) -> None:
+    def _on_listener_utterance(self, pcm: bytes, from_interrupt: bool = False) -> None:
         if (
             not self.asr_ready
             or self.recording
             or self.transcribing
-            or self.local_speaking
             or self.enrolling
-            or is_speaker_active()
         ):
             return
-        threading.Thread(target=self._handle_listener_pcm, args=(pcm,), daemon=True).start()
+        if not from_interrupt and (self.local_speaking or is_speaker_active()):
+            return
+        threading.Thread(target=self._handle_listener_pcm, args=(pcm, from_interrupt), daemon=True).start()
 
-    def _handle_listener_pcm(self, pcm: bytes) -> None:
-        if self.recording or self.transcribing or self.local_speaking or self.enrolling or is_speaker_active():
+    def _handle_listener_pcm(self, pcm: bytes, from_interrupt: bool = False) -> None:
+        if self.recording or self.transcribing or self.enrolling:
+            return
+        if not from_interrupt and (self.local_speaking or is_speaker_active()):
             return
         self.transcribing = True
         in_active_mode = self._is_active_chat_window() or self.lock_agent
@@ -4230,6 +4251,7 @@ class DualVoiceHubApp:
         GlassDropdown.close_any()
         self._next_req_gen()
         self.recording = True
+        set_user_speaking_flag(True)
         who = "大肥鱼(S6)" if self.active_agent == "dafeiyu" else f"哈基米({self._hakimi_spk_name()})"
         self._set_talk_btn_state("recording", f"⏹️ 正在听你对{who}说... (再按发送)")
         self._set_status("🔴 手动录音中...", "#FDA4AF")
@@ -4239,6 +4261,11 @@ class DualVoiceHubApp:
             if self.mic_listener is not None:
                 self.mic_listener.stop()
             sil_chunks, max_chunks = self._get_vad_params()
+
+            def _on_manual_elapsed(sec: float) -> None:
+                set_user_speaking_flag(True)
+                self.root.after(0, lambda s=int(sec): self._set_status(f"🔴 录音中 ({s}s)...", "#FDA4AF"))
+
             self.recorder = WinMMRecorder(
                 dev_id=self.mic_id,
                 on_level=self._update_meter,
@@ -4246,7 +4273,7 @@ class DualVoiceHubApp:
                 auto_stop_silence=True,
                 end_silence_chunks=max(24, sil_chunks + 3),
                 max_chunks=max(1800, max_chunks),
-                on_elapsed=lambda sec: self.root.after(0, lambda s=int(sec): self._set_status(f"🔴 录音中 ({s}s)...", "#FDA4AF")),
+                on_elapsed=_on_manual_elapsed,
             )
             self.recorder.start()
 
@@ -4256,6 +4283,7 @@ class DualVoiceHubApp:
         if not self.recording:
             return
         self.recording = False
+        set_user_speaking_flag(False)
         self.transcribing = True
         self._set_talk_btn_state("busy", "⚡ 极速识别中...")
         self._set_status("⚡ SenseVoice 识别中...", "#FDE68A")
@@ -4308,6 +4336,7 @@ class DualVoiceHubApp:
     def _on_close(self) -> None:
         GlassDropdown.close_any()
         self.running = False
+        set_user_speaking_flag(False)
         try:
             if self.mic_listener is not None:
                 self.mic_listener.stop()
