@@ -44,26 +44,42 @@ function loadPcmSamples(filePath) {
   const buf = fs.readFileSync(filePath);
   const count = Math.floor(buf.length / 2);
   const samples = new Float32Array(count);
-  let sum = 0;
-  for (let i = 0; i < count; i++) sum += buf.readInt16LE(i * 2);
-  const mean = count > 0 ? sum / count : 0;
-  let peak = 0;
+  if (count === 0) return samples;
+  // 1st-order ~80Hz high-pass filter removes DC offset, desk bumps, and breath rumble
+  let prevX = buf.readInt16LE(0) / 32768.0;
+  let prevY = 0;
   for (let i = 0; i < count; i++) {
-    const v = buf.readInt16LE(i * 2) - mean;
-    const av = Math.abs(v);
-    if (av > peak) peak = av;
-    samples[i] = v / 32768.0;
-  }
-  if (peak > 80) {
-    const gain = Math.min(10.0, (0.85 * 32768.0) / peak);
-    for (let i = 0; i < count; i++) {
-      let s = samples[i] * gain;
-      if (s > 1) s = 1;
-      else if (s < -1) s = -1;
-      samples[i] = s;
-    }
+    const x = buf.readInt16LE(i * 2) / 32768.0;
+    const y = x - prevX + 0.968 * prevY;
+    prevX = x;
+    prevY = y;
+    samples[i] = y;
   }
   return samples;
+}
+
+function normalizeSegmentRms(seg) {
+  // Per-segment soft-RMS AGC so one loud spike/cough never crushes quieter words in long speeches
+  const n = seg.length;
+  if (n === 0) return seg;
+  let sumSq = 0;
+  let peak = 0;
+  for (let i = 0; i < n; i++) {
+    const v = seg[i];
+    sumSq += v * v;
+    const av = Math.abs(v);
+    if (av > peak) peak = av;
+  }
+  const rms = Math.sqrt(sumSq / n);
+  if (peak < 0.0025 || rms < 0.0008) return seg;
+  const gain = Math.min(14.0, Math.max(0.8, 0.11 / Math.max(rms, 0.005)));
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const v = seg[i] * gain;
+    // Soft tanh limiter above 0.85 prevents clipping distortion while lifting normal speech
+    out[i] = Math.abs(v) <= 0.85 ? v : Math.tanh(v);
+  }
+  return out;
 }
 
 function extractActiveSpeech(samples) {
@@ -114,7 +130,8 @@ function extractActiveSpeech(samples) {
 
 function computeNormalizedEmbedding(samples) {
   if (!speakerExtractor) return { embedding: null, speechSec: 0 };
-  const { speech, speechSec } = extractActiveSpeech(samples);
+  const normSamples = normalizeSegmentRms(samples);
+  const { speech, speechSec } = extractActiveSpeech(normSamples);
   // Cap CAM++ waveform to 16s of active speech so 1-5 min monologues stay fast & accurate
   const maxSpSamples = 16 * 16000;
   let camInput = speech;
@@ -142,12 +159,12 @@ function computeNormalizedEmbedding(samples) {
 }
 
 function decodeSamplesChunked(samples) {
-  // SenseVoice OfflineRecognizer works best on <=25s segments; split long monologues at low-energy pauses
+  // SenseVoice OfflineRecognizer accuracy is sharpest on <=19s segments with per-chunk soft-RMS AGC
   const sr = 16000;
-  const maxSingle = 24 * sr;
+  const maxSingle = 19 * sr;
   if (samples.length <= maxSingle) {
     const stream = recognizer.createStream();
-    stream.acceptWaveform({ sampleRate: sr, samples });
+    stream.acceptWaveform({ sampleRate: sr, samples: normalizeSegmentRms(samples) });
     recognizer.decode(stream);
     const res = recognizer.getResult(stream);
     return (res && res.text ? res.text : "").trim();
@@ -155,8 +172,8 @@ function decodeSamplesChunked(samples) {
 
   const parts = [];
   const win = 1600; // 100ms window for pause boundary search
-  const minSeg = 15 * sr;
-  const maxSeg = 24 * sr;
+  const minSeg = 12 * sr;
+  const maxSeg = 19 * sr;
   let pos = 0;
   while (pos < samples.length) {
     const remain = samples.length - pos;
@@ -164,7 +181,7 @@ function decodeSamplesChunked(samples) {
     if (remain > maxSeg) {
       const searchStart = pos + minSeg;
       const searchEnd = Math.min(samples.length - win, pos + maxSeg);
-      let bestCut = pos + 21 * sr;
+      let bestCut = pos + 16 * sr;
       let bestEnergy = Infinity;
       for (let c = searchStart; c <= searchEnd; c += win) {
         let sq = 0;
@@ -182,7 +199,7 @@ function decodeSamplesChunked(samples) {
     const seg = samples.subarray(pos, end);
     if (seg.length >= 1600) {
       const stream = recognizer.createStream();
-      stream.acceptWaveform({ sampleRate: sr, samples: seg });
+      stream.acceptWaveform({ sampleRate: sr, samples: normalizeSegmentRms(seg) });
       recognizer.decode(stream);
       const res = recognizer.getResult(stream);
       const t = (res && res.text ? res.text : "").trim();

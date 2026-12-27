@@ -21,5 +21,6 @@
   "dsh_vits2890_ja_dub": false,
   "dub_lang": "zh",
   "dsh_dub_lang": "zh",
-  "ui_theme": "dinner"
+  "ui_theme": "dinner",
+  "asr_mode": "hq"
 }

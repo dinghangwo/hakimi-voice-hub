@@ -1,5 +1,6 @@
 import collections
 import ctypes
+import io
 import json
 import math
 import os
@@ -11,6 +12,8 @@ import threading
 import time
 import tkinter as tk
 import urllib.request
+import uuid
+import wave
 from ctypes import wintypes
 from pathlib import Path
 from tkinter import ttk
@@ -73,6 +76,7 @@ FISH_AGENT_ACK_WAV = BASE_DIR / "fish_agent_ack.wav"
 HAKIMI_MEMORY_FILE = BASE_DIR / "voice_memory.json"
 DAFEIYU_MEMORY_FILE = BASE_DIR / "dafeiyu_memory.json"
 OWNER_VOICEPRINT_FILE = BASE_DIR / "owner_voiceprint.json"
+ASR_HOTWORDS_FILE = BASE_DIR / "asr_hotwords.json"
 
 VP_THRESHOLDS = [
     ("宽松", 0.42),
@@ -258,6 +262,7 @@ HAKIMI_VARIANTS = [
     "海精明",
     "还精敏",
     "还几米",
+    "还吉米",
     "卡吉米",
     "嗨吉米",
     "嗨基米",
@@ -787,6 +792,224 @@ def load_deepseek_api_key() -> str:
     except Exception:
         pass
     return ""
+
+
+def load_siliconflow_api_key() -> str:
+    env_key = os.environ.get("SILICONFLOW_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    try:
+        if DSH_CRED_FILE.exists():
+            txt = DSH_CRED_FILE.read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r'SILICONFLOW_API_KEY:\s*"?([^\s"\n]+)"?', txt)
+            if m:
+                return m.group(1).strip()
+    except Exception:
+        pass
+    return ""
+
+
+_HOTWORD_CACHE: dict = {"mtime": -1.0, "hotwords": [], "replacements": []}
+
+
+def load_asr_hotwords() -> tuple[list[str], list[tuple[str, str]]]:
+    try:
+        if ASR_HOTWORDS_FILE.exists():
+            mt = ASR_HOTWORDS_FILE.stat().st_mtime
+            if mt != _HOTWORD_CACHE["mtime"]:
+                data = json.loads(ASR_HOTWORDS_FILE.read_text(encoding="utf-8"))
+                hws = [str(x).strip() for x in (data.get("hotwords") or []) if str(x).strip()]
+                rep_map = data.get("exact_replacements") or {}
+                reps = sorted(
+                    [(str(k), str(v)) for k, v in rep_map.items() if k and v],
+                    key=lambda kv: len(kv[0]),
+                    reverse=True,
+                )
+                _HOTWORD_CACHE["mtime"] = mt
+                _HOTWORD_CACHE["hotwords"] = hws
+                _HOTWORD_CACHE["replacements"] = reps
+    except Exception as e:
+        log(f"load_asr_hotwords error: {e}")
+    return _HOTWORD_CACHE["hotwords"], _HOTWORD_CACHE["replacements"]
+
+
+def apply_hotword_rules(text: str) -> str:
+    out = (text or "").strip()
+    if not out:
+        return ""
+    _, reps = load_asr_hotwords()
+    for wrong, right in reps:
+        if wrong in out:
+            out = out.replace(wrong, right)
+    return out
+
+
+def _normalize_chunk_to_wav(seg_f32: np.ndarray, sr: int = 16000) -> bytes:
+    if len(seg_f32) == 0:
+        return b""
+    rms = float(np.sqrt(np.mean(seg_f32 * seg_f32)))
+    peak = float(np.max(np.abs(seg_f32)))
+    if peak > 0.0025 and rms > 0.0008:
+        gain = min(14.0, max(0.8, 0.11 / max(rms, 0.005)))
+        scaled = seg_f32 * gain
+        over = np.abs(scaled) > 0.85
+        if np.any(over):
+            scaled = np.where(over, np.tanh(scaled), scaled)
+    else:
+        scaled = seg_f32
+    i16 = np.clip(scaled * 32767.0, -32768.0, 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(i16.tobytes())
+    return buf.getvalue()
+
+
+def pcm_to_clean_wav_chunks(pcm: bytes, sr: int = 16000, max_chunk_sec: float = 42.0) -> list[bytes]:
+    raw = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    if len(raw) < 4000:
+        return []
+    # Remove DC offset cleanly (per-chunk RMS AGC handles loudness balance)
+    raw = raw - float(np.mean(raw))
+    max_len = int(max_chunk_sec * sr)
+    if len(raw) <= max_len:
+        return [_normalize_chunk_to_wav(raw, sr)]
+
+    chunks: list[bytes] = []
+    win = int(0.1 * sr)
+    min_seg = int(28.0 * sr)
+    pos = 0
+    while pos < len(raw):
+        remain = len(raw) - pos
+        end = len(raw)
+        if remain > max_len:
+            s_start = pos + min_seg
+            s_end = min(len(raw) - win, pos + max_len)
+            best_cut = pos + int(36.0 * sr)
+            best_e = float("inf")
+            for c in range(s_start, s_end + 1, win):
+                sl = raw[c : c + win]
+                e = float(np.dot(sl, sl))
+                if e < best_e:
+                    best_e = e
+                    best_cut = c + (win >> 1)
+            end = best_cut
+        seg = raw[pos:end]
+        if len(seg) >= 1600:
+            chunks.append(_normalize_chunk_to_wav(seg, sr))
+        pos = end
+    return chunks
+
+
+def transcribe_qwen3_asr(pcm: bytes) -> tuple[str, int]:
+    """High-precision Qwen/Qwen3-ASR-1.7B transcription via SiliconFlow (zero local VRAM)."""
+    sf_key = load_siliconflow_api_key()
+    if not sf_key:
+        return "", 0
+    wav_chunks = pcm_to_clean_wav_chunks(pcm, max_chunk_sec=42.0)
+    if not wav_chunks:
+        return "", 0
+    hws, _ = load_asr_hotwords()
+    prompt_str = "，".join(hws[:65]) if hws else ""
+    t0 = time.time()
+    parts: list[str] = []
+    try:
+        for wbytes in wav_chunks:
+            boundary = "----AgAsr" + uuid.uuid4().hex
+            body_parts = [
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nQwen/Qwen3-ASR-1.7B\r\n".encode("utf-8"),
+            ]
+            if prompt_str:
+                body_parts.append(
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n{prompt_str}\r\n".encode("utf-8")
+                )
+            body_parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n".encode("utf-8")
+                + wbytes
+                + b"\r\n"
+            )
+            body_parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+            chunk_sec = max(1.0, len(wbytes) / 32000.0)
+            req = urllib.request.Request(
+                "https://api.siliconflow.cn/v1/audio/transcriptions",
+                data=b"".join(body_parts),
+                headers={
+                    "Authorization": f"Bearer {sf_key}",
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=max(10.0, chunk_sec * 0.4 + 10.0)) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            seg_txt = (data.get("text") or "").strip()
+            if seg_txt:
+                parts.append(seg_txt)
+        full_txt = "".join(parts).strip()
+        ms = int((time.time() - t0) * 1000)
+        if is_hallucination(full_txt):
+            return "", ms
+        return full_txt, ms
+    except Exception as e:
+        log(f"Qwen3-ASR fallback to local SenseVoice: {e}")
+        return "", int((time.time() - t0) * 1000)
+
+
+def proofread_asr_text(raw_text: str, enable_llm: bool = True) -> tuple[str, int]:
+    """
+    Two-stage ASR post-refiner:
+    1) 0ms deterministic domain hotword dictionary (asr_hotwords.json)
+    2) ~500ms DeepSeek context-aware homophone proofreader with strict anti-hallucination guardrails.
+    """
+    cleaned = apply_hotword_rules(raw_text)
+    if not cleaned or not enable_llm or len(cleaned) < 8:
+        return cleaned, 0
+    ds_key = load_deepseek_api_key()
+    if not ds_key:
+        return cleaned, 0
+    hws, _ = load_asr_hotwords()
+    hw_str = "、".join(hws[:80]) if hws else "哈基米、大肥鱼、魔兽争霸3"
+    sys_prompt = (
+        "你是中文语音识别(ASR)极速校对器。输入是语音识别转写稿，可能含同音字、近音词或专有名词失真。\n"
+        "严格规则：\n"
+        "1. 只修正同音/近音错别字、明显漏吞音词和断句标点；严禁改写原意、严禁总结、严禁删减或扩写、严禁回答用户问题。\n"
+        "2. 保留用户原有口语表达与语气，尽量逐字贴合原话发音。\n"
+        f"3. 优先对照以下高频专有名词词库纠偏（仅在发音确实贴合语境时替换，绝不生搬硬套）：\n{hw_str}\n"
+        "4. 只输出校对后的纯文本，不要任何说明、引号或前缀。"
+    )
+    t0 = time.time()
+    try:
+        body = json.dumps(
+            {
+                "model": "deepseek-chat",
+                "temperature": 0.0,
+                "max_tokens": min(1600, max(240, len(cleaned) * 2)),
+                "messages": [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": cleaned},
+                ],
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.deepseek.com/chat/completions",
+            data=body,
+            headers={"Authorization": f"Bearer {ds_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        timeout_s = max(4.5, min(12.0, len(cleaned) * 0.015 + 4.0))
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        out = (data["choices"][0]["message"]["content"] or "").strip()
+        ms = int((time.time() - t0) * 1000)
+        # Strict anti-hallucination length guardrail: reject if LLM summarized or went off-rails
+        if not out or len(out) < len(cleaned) * 0.62 or len(out) > len(cleaned) * 1.45:
+            return cleaned, ms
+        return apply_hotword_rules(out), ms
+    except Exception as e:
+        log(f"ASR proofread fallback: {e}")
+        return cleaned, int((time.time() - t0) * 1000)
 
 
 def load_fatfish_persona() -> str:
@@ -1756,6 +1979,9 @@ class DualVoiceHubApp:
         self.talk_pace = str(self.state.get("talk_pace", "long") or "long")
         if self.talk_pace not in TALK_PACE_MAP:
             self.talk_pace = "long"
+        self.asr_mode = str(self.state.get("asr_mode", "hq") or "hq")
+        if self.asr_mode not in ("hq", "local"):
+            self.asr_mode = "hq"
         self.active_window_sec = float(TALK_PACE_MAP[self.talk_pace][4])
         self.volume_scale = float(self.state.get("volume", 1.45))
         self.dsh_volume_scale = float(self.state.get("dsh_volume", 0.45))
@@ -2262,13 +2488,21 @@ class DualVoiceHubApp:
             top_highlight=12,
         )
 
-        self.canvas.create_text(
-            182,
-            484,
-            text="点右上 ✦ 切换主题 · 拖顶部可移动",
-            fill="#94A3B8",
-            font=("Microsoft YaHei UI", 7),
-            anchor="w",
+        self.asr_mode_btn = CanvasPill(
+            self.canvas,
+            180,
+            471,
+            190,
+            25,
+            text="",
+            command=self._toggle_asr_mode,
+            radius=9,
+            fill=(30, 58, 138, 224),
+            hover_fill=(37, 99, 235, 245),
+            border=(147, 197, 253, 150),
+            fg="#EFF6FF",
+            font=("Microsoft YaHei UI", 8, "bold"),
+            top_highlight=16,
         )
 
         self.vp_enroll_btn = CanvasPill(
@@ -2292,6 +2526,7 @@ class DualVoiceHubApp:
         self._refresh_mode_buttons()
         self._refresh_lock_ui()
         self._refresh_pace_ui()
+        self._refresh_asr_mode_ui()
         self._sync_voice_dropdown()
         self._sync_lang_dropdown()
         self._refresh_volume_label()
@@ -2526,6 +2761,39 @@ class DualVoiceHubApp:
             f"⏱️ 已切为【{lbl}】：停顿 {sil_c/10:.1f}s 才断句，单次最长 {max_c//10}s，保持对话 {int(win_s)}s",
             "#A7F3D0",
         )
+
+    def _refresh_asr_mode_ui(self) -> None:
+        if not hasattr(self, "asr_mode_btn"):
+            return
+        if self.asr_mode == "hq":
+            self.asr_mode_btn.set_style(
+                fill=(30, 64, 175, 228),
+                hover_fill=(37, 99, 235, 246),
+                grad_to=(79, 70, 229, 225),
+                border=(147, 197, 253, 165),
+                fg="#EFF6FF",
+                text="🎯 高精识别 (Qwen3+校对)",
+            )
+        else:
+            self.asr_mode_btn.set_style(
+                fill=(26, 31, 58, 195),
+                hover_fill=(44, 52, 92, 232),
+                grad_to=None,
+                border=(130, 140, 200, 82),
+                fg="#CBD5E1",
+                text="⚡ 本地极速 (SenseVoice)",
+            )
+
+    def _toggle_asr_mode(self) -> None:
+        self.asr_mode = "local" if self.asr_mode == "hq" else "hq"
+        self._save_opts()
+        self._refresh_asr_mode_ui()
+        if self.asr_mode == "hq":
+            self._set_status("🎯 已开高精识别+校对", "#93C5FD")
+            self._set_preview("🎯 高精识别已开启：先本地声纹验证，再走 Qwen3-ASR 1.7B + 词库校对！", "#BFDBFE")
+        else:
+            self._set_status("⚡ 已切纯本地识别", "#CBD5E1")
+            self._set_preview("⚡ 已切回纯本地 SenseVoice 识别（保留本地热词替换）", "#94A3B8")
 
     def _on_speech_activity(self, elapsed_sec: float | None) -> None:
         if elapsed_sec is None:
@@ -3262,6 +3530,7 @@ class DualVoiceHubApp:
         self.state["voiceprint_threshold"] = self.vp_threshold
         self.state["lock_agent"] = bool(self.lock_agent)
         self.state["talk_pace"] = self.talk_pace
+        self.state["asr_mode"] = self.asr_mode
         self.state["active_window_sec"] = int(self.active_window_sec)
         save_state(self.state)
 
@@ -3505,10 +3774,72 @@ class DualVoiceHubApp:
         in_active_mode = self._is_active_chat_window() or self.lock_agent
         vp_active = bool(self.vp_enabled_var.get()) and self.voiceprint.has_profile() and self.asr.speaker_ready
         audio_sec = len(pcm) / 32000.0
-        asr_hint = f"⚡ 长语音识别中({int(audio_sec)}s)..." if audio_sec >= 14.0 else "⚡ 极速识别中..."
-        self.root.after(0, lambda h=asr_hint: self._set_status(h, "#EBCB8B"))
+        use_hq_cloud = (
+            self.asr_mode == "hq"
+            and bool(load_siliconflow_api_key())
+            and (in_active_mode or audio_sec >= 1.5)
+        )
+
+        text, ms, emb, speech_sec = "", 0, None, audio_sec
+        vp_checked_early = False
+        vp_log = ""
+        speaker_name = ""
+        asr_tag = "sv"
+
         try:
-            text, ms, emb, speech_sec = self.asr.transcribe_and_embed(pcm, extract_embedding=vp_active)
+            if use_hq_cloud:
+                # 1) Voiceprint-first local gate: strangers/TV get blocked locally in ~30ms with ZERO cloud upload!
+                if vp_active:
+                    emb, speech_sec, emb_ms = self.asr.extract_embedding_pcm(pcm)
+                    if emb is not None:
+                        passed, vp_score, eff_th, best_name = self.voiceprint.verify(
+                            emb,
+                            threshold=self.vp_threshold,
+                            speech_sec=speech_sec,
+                            has_wake=False,
+                            in_active_mode=in_active_mode,
+                        )
+                        vp_log = f" vp={best_name}:{vp_score:.2f}/{'PASS' if passed else 'BLOCK'}(th={eff_th:.2f},sec={speech_sec:.2f})"
+                        if not passed:
+                            # Short idle clips (<1.35s) might still be an owner wake call; fall back to local check
+                            if in_active_mode or speech_sec >= 1.35:
+                                log(f"Local VP pre-block ({emb_ms}ms):{vp_log} active={in_active_mode} lock={self.lock_agent} (0 cloud upload)")
+                                self.root.after(
+                                    0,
+                                    lambda sc=vp_score, th=eff_th: self._set_preview(
+                                        f"🛡️ 已本地过滤陌生人/背景音 ({sc:.2f}<{th:.2f})", "#FBBF24"
+                                    ),
+                                )
+                                return
+                            use_hq_cloud = False
+                        else:
+                            vp_checked_early = True
+                            speaker_name = best_name
+
+                if use_hq_cloud:
+                    asr_hint = f"🎯 高精识别({int(audio_sec)}s)..." if audio_sec >= 12.0 else "🎯 Qwen3高精识别中..."
+                    self.root.after(0, lambda h=asr_hint: self._set_status(h, "#93C5FD"))
+                    text, ms = transcribe_qwen3_asr(pcm)
+                    if text:
+                        asr_tag = "qwen3"
+                    else:
+                        # Seamless fallback to local upgraded SenseVoice
+                        text, ms = self.asr.transcribe_pcm(pcm)
+                        asr_tag = "sv_fb"
+
+            if not use_hq_cloud:
+                asr_hint = f"⚡ 长语音识别中({int(audio_sec)}s)..." if audio_sec >= 14.0 else "⚡ 极速识别中..."
+                self.root.after(0, lambda h=asr_hint: self._set_status(h, "#EBCB8B"))
+                text, ms, emb, speech_sec = self.asr.transcribe_and_embed(pcm, extract_embedding=vp_active)
+                asr_tag = "sv"
+
+            if text:
+                if self.asr_mode == "hq" and len(text) >= 8:
+                    self.root.after(0, lambda: self._set_status("✨ 智能词库校对中...", "#A7F3D0"))
+                fixed_text, fix_ms = proofread_asr_text(text, enable_llm=(self.asr_mode == "hq"))
+                if fixed_text and fixed_text != text:
+                    log(f"ASR refine ({fix_ms}ms): {text!r} -> {fixed_text!r}")
+                    text = fixed_text
         except Exception as e:
             log(f"asr error: {e}")
             text, ms, emb, speech_sec = "", 0, None, 0.0
@@ -3527,10 +3858,8 @@ class DualVoiceHubApp:
             query = norm_text
             is_bare = False
 
-        # Multi-speaker voiceprint verification gate (blocks bystanders & TV/video audio)
-        vp_log = ""
-        speaker_name = ""
-        if vp_active and emb is not None:
+        # Multi-speaker voiceprint verification gate (if not already verified before cloud ASR)
+        if not vp_checked_early and vp_active and emb is not None:
             passed, vp_score, eff_th, best_name = self.voiceprint.verify(
                 emb,
                 threshold=self.vp_threshold,
@@ -3540,7 +3869,7 @@ class DualVoiceHubApp:
             )
             vp_log = f" vp={best_name}:{vp_score:.2f}/{'PASS' if passed else 'BLOCK'}(th={eff_th:.2f},sec={speech_sec:.2f})"
             if not passed:
-                log(f"Heard ({ms}ms):{vp_log} active={in_active_mode} lock={self.lock_agent} wake={wake_agent} text={norm_text!r}")
+                log(f"Heard[{asr_tag}] ({ms}ms):{vp_log} active={in_active_mode} lock={self.lock_agent} wake={wake_agent} text={norm_text!r}")
                 short = norm_text if len(norm_text) <= 18 else norm_text[:17] + "…"
                 self.root.after(
                     0,
@@ -3551,7 +3880,7 @@ class DualVoiceHubApp:
                 return
             speaker_name = best_name
 
-        log(f"Heard ({ms}ms):{vp_log} active={in_active_mode} lock={self.lock_agent} cur={self.active_agent} wake={wake_agent} bare={is_bare} text={norm_text!r}")
+        log(f"Heard[{asr_tag}] ({ms}ms):{vp_log} active={in_active_mode} lock={self.lock_agent} cur={self.active_agent} wake={wake_agent} bare={is_bare} text={norm_text!r}")
 
         if wake_agent is not None:
             gen = self._next_req_gen()
@@ -4299,8 +4628,22 @@ class DualVoiceHubApp:
             if len(pcm) < 6400:
                 self.root.after(0, lambda: self._after_manual("说话时间太短，请再试一次"))
                 return
-            text, ms = self.asr.transcribe_pcm(pcm)
-            log(f"Manual ASR ({ms}ms): {text!r}")
+            text, ms = "", 0
+            asr_tag = "sv"
+            if self.asr_mode == "hq" and load_siliconflow_api_key():
+                self.root.after(0, lambda: self._set_status("🎯 Qwen3高精识别中...", "#93C5FD"))
+                text, ms = transcribe_qwen3_asr(pcm)
+                if text:
+                    asr_tag = "qwen3"
+            if not text:
+                text, ms = self.asr.transcribe_pcm(pcm)
+                asr_tag = "sv_fb" if self.asr_mode == "hq" else "sv"
+            if text:
+                fixed_text, fix_ms = proofread_asr_text(text, enable_llm=(self.asr_mode == "hq"))
+                if fixed_text and fixed_text != text:
+                    log(f"Manual ASR refine ({fix_ms}ms): {text!r} -> {fixed_text!r}")
+                    text = fixed_text
+            log(f"Manual ASR[{asr_tag}] ({ms}ms): {text!r}")
             if not text:
                 self.root.after(0, lambda: self._after_manual("未识别到清晰语音"))
                 return
