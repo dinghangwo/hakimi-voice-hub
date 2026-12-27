@@ -1,0 +1,18 @@
+# Runtime state & private user data (NEVER commit)
+owner_voiceprint.json
+voice_memory.json
+dafeiyu_memory.json
+last_spoken.json
+last_dsh_spoken.json
+state.json
+*.log
+*.pid
+*.flag
+*.orig.wav
+backups/
+__pycache__/
+*.pyc
+
+# Large binary model weights (distributed via GitHub Releases zip)
+models/*.onnx
+
