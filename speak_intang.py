@@ -62,9 +62,11 @@ DEFAULT_STATE = {
     "enabled": True,
     "voice": "bella",
     "dsh_voice": "claire",
+    "codex_voice": "vits2890:10031",
     "speed": 1.12,
     "volume": 1.45,
     "dsh_volume": 0.45,
+    "codex_volume": 0.45,
     "device_keyword": "IN糖",
     "dsh_device_keyword": "S6",
     "mic_keyword": "WL24A",
@@ -77,8 +79,10 @@ DEFAULT_STATE = {
     "voiceprint_threshold": 0.50,
     "vits2890_ja_dub": True,
     "dsh_vits2890_ja_dub": False,
+    "codex_vits2890_ja_dub": False,
     "dub_lang": "ja",       # ja | zh | en | ko | auto
     "dsh_dub_lang": "zh",   # ja | zh | en | ko | auto
+    "codex_dub_lang": "zh", # ja | zh | en | ko | auto
 }
 
 DUB_LANG_VALID = {"auto", "zh", "ja", "en", "ko"}
@@ -89,6 +93,7 @@ def resolve_dub_lang(
     is_s6: bool = False,
     dub_lang_override: str | None = None,
     ja_dub_override: bool | None = None,
+    agent: str = "",
 ) -> str:
     if dub_lang_override:
         cand = str(dub_lang_override).strip().lower()
@@ -96,6 +101,12 @@ def resolve_dub_lang(
             return cand
     if ja_dub_override is not None:
         return "ja" if ja_dub_override else "auto"
+    a = str(agent or "").strip().lower()
+    if a in ("fangyulong", "codex", "gpt"):
+        raw = str(state.get("codex_dub_lang", "") or "").strip().lower()
+        if raw in DUB_LANG_VALID:
+            return raw
+        return "ja" if bool(state.get("codex_vits2890_ja_dub", False)) else "zh"
     key = "dsh_dub_lang" if is_s6 else "dub_lang"
     raw = str(state.get(key, "") or "").strip().lower()
     if raw in DUB_LANG_VALID:
@@ -174,6 +185,9 @@ _DUB_QUICK_CACHE = {
         "收到，转给大肥鱼代理去干活！": "りょうかい、すぐに取りかかるね！",
         "哈基米试音，这个声音和语种怎么样？": "ハキミの音声テストだよ！この声と言語はどうかな？",
         "大肥鱼试音，这个声音和语种怎么样？": "デカサカナの音声テストだよ！この声と言語はどう？",
+        "白龙娘在呢，请讲！": "はい、バイロンニャンここにいるよ！どうぞ！",
+        "收到，白龙娘马上动手处理！": "りょうかい、バイロンニャンがすぐに対応するね！",
+        "白龙娘试音，这个声音和语种怎么样？": "バイロンニャンの音声テストだよ！この声と言語はどうかな？",
     },
     "en": {
         "在呢，你说！": "I'm here! Go ahead!",
@@ -183,6 +197,9 @@ _DUB_QUICK_CACHE = {
         "收到，转给大肥鱼代理去干活！": "Copy that! Passing it to the Fatfish agent right now!",
         "哈基米试音，这个声音和语种怎么样？": "Hakimi voice check! How do this voice and language sound?",
         "大肥鱼试音，这个声音和语种怎么样？": "Fatfish voice check! How do this voice and language sound?",
+        "白龙娘在呢，请讲！": "Bailongniang here! Go ahead!",
+        "收到，白龙娘马上动手处理！": "Copy that! Bailongniang is on it right now!",
+        "白龙娘试音，这个声音和语种怎么样？": "Bailongniang voice check! How do this voice and language sound?",
     },
     "ko": {
         "在呢，你说！": "네, 여기 있어요! 말씀하세요!",
@@ -192,6 +209,9 @@ _DUB_QUICK_CACHE = {
         "收到，转给大肥鱼代理去干活！": "알겠어요, 바로 처리하도록 넘길게요!",
         "哈基米试音，这个声音和语种怎么样？": "하키미 음성 테스트예요! 이 목소리와 언어 어때요?",
         "大肥鱼试音，这个声音和语种怎么样？": "큰물고기 음성 테스트야! 이 목소리랑 언어 어때?",
+        "白龙娘在呢，请讲！": "네, 바이룽냥 여기 있어요! 말씀하세요!",
+        "收到，白龙娘马上动手处理！": "알겠어요, 바이룽냥이 바로 처리할게요!",
+        "白龙娘试音，这个声音和语种怎么样？": "바이룽냥 음성 테스트예요! 이 목소리와 언어 어때요?",
     },
 }
 
@@ -199,17 +219,17 @@ _DUB_PROMPTS = {
     "ja": (
         "你是动漫配音台词翻译。把用户的中文口语自然地翻译成地道、口语化、生动的日语配音台词。"
         "严格要求：只输出纯日语台词本身，绝不夹杂中文，绝不输出解释、括号注释或罗马音；"
-        "把“哈基米”音译为“ハキミ”，“大肥鱼”音译为“デカサカナ”，“小爱”音译为“シャオアイ”，“IN糖”音译为“インタン”。"
+        "把“哈基米”音译为“ハキミ”，“大肥鱼”音译为“デカサカナ”，“白龙娘”音译为“バイロンニャン”，“小爱”音译为“シャオアイ”，“IN糖”音译为“インタン”。"
     ),
     "en": (
         "You are an anime voice-acting dubbing translator. Translate the user's Chinese conversational line into natural, lively, spoken English."
         "Strictly output ONLY the spoken English line itself — no Chinese characters, no explanations, no brackets or notes. "
-        "Render '哈基米' as 'Hakimi' and '大肥鱼' as 'Fatfish'."
+        "Render '哈基米' as 'Hakimi', '大肥鱼' as 'Fatfish', and '白龙娘' as 'Bailongniang'."
     ),
     "ko": (
         "你是动漫配音台词翻译。把用户的中文口语自然地翻译成地道、口语化、生动的韩语配音台词。"
         "严格要求：只输出纯韩语谚文台词本身，绝不夹杂中文汉字，绝不输出解释、括号注释或罗马音；"
-        "把“哈基米”音译为“하키미”，“大肥鱼”音译为“큰물고기”。"
+        "把“哈基米”音译为“하키미”，“大肥鱼”音译为“큰물고기”，“白龙娘”音译为“바이룽냥”。"
     ),
 }
 

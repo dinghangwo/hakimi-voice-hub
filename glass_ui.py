@@ -473,15 +473,19 @@ class AgentAvatarCard:
         self._bg_hover = ImageTk.PhotoImage(
             render_rounded_rect(w, h, 13, fill=(32, 37, 68, 224), border=(168, 162, 235, 115), border_width=1, top_highlight=22)
         )
-        av_size = h - 14
+        compact = w < 190
+        av_size = h - (16 if compact else 14)
         self._av_active = ImageTk.PhotoImage(make_circular_avatar(avatar_path, size=av_size, ring_color=ring_active, ring_width=2, dim=False))
         self._av_idle = ImageTk.PhotoImage(make_circular_avatar(avatar_path, size=av_size, ring_color=(120, 128, 165, 150), ring_width=2, dim=True))
 
+        av_pad_x = 6 if compact else 8
+        av_pad_y = (h - av_size) // 2
         self._bg_item = canvas.create_image(x, y, image=self._bg_idle, anchor="nw", tags=(self._tag,))
-        self._av_item = canvas.create_image(x + 8, y + 7, image=self._av_idle, anchor="nw", tags=(self._tag,))
-        tx = x + av_size + 16
+        self._av_item = canvas.create_image(x + av_pad_x, y + av_pad_y, image=self._av_idle, anchor="nw", tags=(self._tag,))
+        tx = x + av_pad_x + av_size + (7 if compact else 8)
+        title_font = ("Microsoft YaHei UI", 8, "bold") if compact else ("Microsoft YaHei UI", 9, "bold")
         self._title_item = canvas.create_text(
-            tx, y + h // 2 - 9, text=title, fill="#E2E8F0", font=("Microsoft YaHei UI", 9, "bold"), anchor="w", tags=(self._tag,)
+            tx, y + h // 2 - 9, text=title, fill="#E2E8F0", font=title_font, anchor="w", tags=(self._tag,)
         )
         self._sub_item = canvas.create_text(
             tx, y + h // 2 + 10, text=subtitle, fill="#94A3B8", font=("Microsoft YaHei UI", 7), anchor="w", tags=(self._tag,)

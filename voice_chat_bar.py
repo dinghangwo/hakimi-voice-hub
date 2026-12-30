@@ -1,10 +1,12 @@
 import collections
 import ctypes
+import glob
 import io
 import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -70,13 +72,24 @@ BAR_PID_FILE = BASE_DIR / "voice_bar.pid"
 
 WAKE_ACK_WAV = BASE_DIR / "wake_ack.wav"
 FISH_ACK_WAV = BASE_DIR / "fish_ack.wav"
+DRAGON_ACK_WAV = BASE_DIR / "baigongniang_ack.wav"
 HAKIMI_AGENT_ACK_WAV = BASE_DIR / "hakimi_agent_ack.wav"
 FISH_AGENT_ACK_WAV = BASE_DIR / "fish_agent_ack.wav"
+DRAGON_AGENT_ACK_WAV = BASE_DIR / "baigongniang_agent_ack.wav"
 
 HAKIMI_MEMORY_FILE = BASE_DIR / "voice_memory.json"
 DAFEIYU_MEMORY_FILE = BASE_DIR / "dafeiyu_memory.json"
+FANGYULONG_MEMORY_FILE = BASE_DIR / "fangyulong_memory.json"
+FANGYULONG_CODEX_SESSION_FILE = BASE_DIR / "fangyulong_codex_session.json"
+CODEX_WORKDIR = Path(r"D:\哈基米\修改地图及方案")
 OWNER_VOICEPRINT_FILE = BASE_DIR / "owner_voiceprint.json"
 ASR_HOTWORDS_FILE = BASE_DIR / "asr_hotwords.json"
+
+AGENT_NAMES = {
+    "hakimi": "哈基米",
+    "dafeiyu": "大肥鱼",
+    "fangyulong": "白龙娘",
+}
 
 VP_THRESHOLDS = [
     ("宽松", 0.42),
@@ -86,9 +99,9 @@ VP_THRESHOLDS = [
 
 # (key, badge_label, end_silence_100ms, max_utt_100ms, active_window_sec)
 TALK_PACE_PRESETS = [
-    ("standard", "标准 · 停顿1.4s/45s", 14, 450, 35.0),
-    ("long", "长聊 · 停顿2.5s/3分", 25, 1800, 120.0),
-    ("marathon", "演讲 · 停顿3.8s/5分", 38, 3000, 300.0),
+    ("standard", "标准 · 停顿1.5s/45s", 15, 450, 40.0),
+    ("long", "长聊 · 停顿3.2s/4分", 32, 2400, 150.0),
+    ("marathon", "演讲 · 停顿4.8s/8分", 48, 4800, 360.0),
 ]
 TALK_PACE_MAP = {p[0]: p for p in TALK_PACE_PRESETS}
 
@@ -228,6 +241,14 @@ VITS2890_SEARCH_ALIASES = {
 
 HAKIMI_VARIANTS = [
     "哈基米",
+    "机器猫",
+    "机气猫",
+    "鸡气猫",
+    "几起猫",
+    "吉起猫",
+    "哈迪米",
+    "Хадими",
+    "хадими",
     "哈吉米",
     "哈鸡米",
     "哈机米",
@@ -275,6 +296,15 @@ HAKIMI_VARIANTS = [
 
 DAFEIYU_VARIANTS = [
     "大肥鱼",
+    "八股鱼",
+    "八古鱼",
+    "巴古鱼",
+    "巴股鱼",
+    "八姑鱼",
+    "把股鱼",
+    "八鼓鱼",
+    "八骨鱼",
+    "八股余",
     "大飞鱼",
     "大菲鱼",
     "大非鱼",
@@ -288,8 +318,35 @@ DAFEIYU_VARIANTS = [
     "肥鱼",
 ]
 
+FANGYULONG_VARIANTS = [
+    "白龙娘", "白公娘", "白宫娘", "白工娘", "白笼娘", "白隆娘", "防御龙",
+    "防雨龙",
+    "房御龙",
+    "放御龙",
+    "防玉龙",
+    "方羽龙",
+    "方宇龙",
+    "防御隆",
+    "防御珑",
+    "防鱼龙",
+    "胖鱼龙",
+    "chatgpt",
+    "chat gpt",
+    "codex",
+    "gpt",
+    "g p t",
+    "gbt",
+    "jpt",
+    "鸡屁踢",
+    "吉屁踢",
+    "机屁踢",
+    "鸡皮踢",
+    "基皮踢",
+]
+
 DAFEIYU_RE = re.compile("|".join(re.escape(v) for v in sorted(DAFEIYU_VARIANTS, key=len, reverse=True)), re.IGNORECASE)
 HAKIMI_RE = re.compile("|".join(re.escape(v) for v in sorted(HAKIMI_VARIANTS, key=len, reverse=True)), re.IGNORECASE)
+FANGYULONG_RE = re.compile("|".join(re.escape(v) for v in sorted(FANGYULONG_VARIANTS, key=len, reverse=True)), re.IGNORECASE)
 
 SLEEP_PHRASES = [
     "退下",
@@ -374,7 +431,7 @@ def match_vits2890_local(query: str, limit: int = 120) -> list[tuple[int, str]]:
 
 
 def extract_enroll_target_name(text: str) -> str:
-    """Extract optional speaker name from e.g. '再建立一个声纹存为小明' or '给小明录声纹'."""
+    """Extract optional speaker name from e.g. '再建立一个声纹存为猪猪' or '给猪猪录声纹'."""
     patterns = [
         r"(?:存为|保存为|命名为|叫做|叫|名为)\s*([\u4e00-\u9fa5A-Za-z0-9_]{1,8})",
         r"(?:给|帮|为)\s*([\u4e00-\u9fa5A-Za-z0-9_]{1,6})\s*(?:录|录入|建立|建|添加|采集)",
@@ -692,21 +749,25 @@ def detect_wake_target(text: str) -> tuple[str | None, str, str, bool]:
     raw = text.strip()
     m_fish = DAFEIYU_RE.search(raw)
     m_haki = HAKIMI_RE.search(raw)
-    if not m_fish and not m_haki:
+    m_drag = FANGYULONG_RE.search(raw)
+    matches = []
+    if m_fish:
+        matches.append((m_fish.start(), "dafeiyu"))
+    if m_haki:
+        matches.append((m_haki.start(), "hakimi"))
+    if m_drag:
+        matches.append((m_drag.start(), "fangyulong"))
+    if not matches:
         return None, raw, raw, False
 
-    # Normalize both names so transcripts look clean
-    norm = DAFEIYU_RE.sub("大肥鱼", HAKIMI_RE.sub("哈基米", raw)).strip()
+    # Normalize all three agent names so transcripts look clean
+    norm = FANGYULONG_RE.sub("白龙娘", DAFEIYU_RE.sub("大肥鱼", HAKIMI_RE.sub("哈基米", raw))).strip()
 
-    # If both names appear in the same utterance, pick whichever was addressed FIRST
-    if m_fish and m_haki:
-        target = "dafeiyu" if m_fish.start() < m_haki.start() else "hakimi"
-    elif m_fish:
-        target = "dafeiyu"
-    else:
-        target = "hakimi"
+    # If multiple names appear in the same utterance, pick whichever was addressed FIRST
+    matches.sort(key=lambda item: item[0])
+    target = matches[0][1]
 
-    t_name = "大肥鱼" if target == "dafeiyu" else "哈基米"
+    t_name = AGENT_NAMES.get(target, "哈基米")
     # Strip the target wake name to form cleaned query (keeps any other agent name intact)
     query = re.sub(
         rf"(?:[\s，,。\.！？!?\-、喂哎嘿嗨切切换到叫唤]*{t_name})+[\s，,。\.！？!?\-、]*",
@@ -1058,6 +1119,14 @@ def call_fast_chat_brain(
     if agent == "dafeiyu":
         sys_prompt = load_fatfish_persona() + "\n你正在通过用户的 S6 音箱语音交流。" + speaker_hint + escalate_rule
         mem_path = DAFEIYU_MEMORY_FILE
+    elif agent == "fangyulong":
+        sys_prompt = (
+            "你是「白龙娘」（由 OpenAI GPT / Codex 驱动），用户的得力 AI 伙伴，跟哈基米、大肥鱼一起协作做《新忍法战场》魔兽地图和日常聊天。"
+            "性格沉稳可靠、直爽利落、偶尔带点可爱的龙系守护气场，正在通过音箱与用户语音交流。"
+            + speaker_hint
+            + escalate_rule
+        )
+        mem_path = FANGYULONG_MEMORY_FILE
     else:
         sys_prompt = (
             "你是「哈基米」，用户的专属语音助手（通过 IN糖 音箱跟用户交流），性格亲切机灵、反应快。"
@@ -1096,9 +1165,150 @@ def call_fast_chat_brain(
     return out, None
 
 
+def find_codex_exe() -> str | None:
+    """Dynamically locate the latest installed OpenAI Codex CLI executable."""
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        cands = sorted(
+            glob.glob(os.path.join(local_app, "OpenAI", "Codex", "bin", "*", "codex.exe")),
+            key=os.path.getmtime,
+            reverse=True,
+        )
+        if cands:
+            return cands[0]
+    w = shutil.which("codex")
+    if w:
+        return w
+    winapps = glob.glob(r"C:\Program Files\WindowsApps\OpenAI.Codex*\**\codex.exe", recursive=True)
+    return winapps[0] if winapps else None
+
+
+def _load_codex_voice_session() -> str:
+    try:
+        if FANGYULONG_CODEX_SESSION_FILE.exists():
+            data = json.loads(FANGYULONG_CODEX_SESSION_FILE.read_text(encoding="utf-8"))
+            sid = str(data.get("session_id", "") or "").strip()
+            if sid:
+                return sid
+    except Exception:
+        pass
+    return ""
+
+
+def _save_codex_voice_session(session_id: str) -> None:
+    try:
+        FANGYULONG_CODEX_SESSION_FILE.write_text(
+            json.dumps({"session_id": session_id, "updated_at": time.time()}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def run_codex_voice_turn(user_text: str, speaker_name: str = "", effort: str = "medium") -> str:
+    """Execute a real Codex (GPT) turn as 「白龙娘」 with persistent session resume and clean voice-ready output."""
+    codex_exe = find_codex_exe()
+    if not codex_exe:
+        raise RuntimeError("未找到本机 Codex 可执行文件")
+
+    workdir = str(CODEX_WORKDIR) if CODEX_WORKDIR.is_dir() else str(BASE_DIR)
+    env = os.environ.copy()
+    env.setdefault("HTTP_PROXY", "http://127.0.0.1:7892")
+    env.setdefault("HTTPS_PROXY", "http://127.0.0.1:7892")
+
+    who_prefix = f"（当前声纹识别到说话人是「{speaker_name}」）" if speaker_name else ""
+    framed_prompt = (
+        f"你是「白龙娘」（由 OpenAI Codex / GPT 驱动），正通过语音对话中枢与用户语音沟通，并与哈基米、大肥鱼协作开发《新忍法战场》。"
+        f"{who_prefix}\n"
+        f"严格红线：D:\\deepseek 与 D:\\dsh-data 绝对只读不可修改；如需写地图新文件优先写到 D:\\哈基米\\修改地图及方案\\07_方案与计划\\协作\\Codex\\。\n"
+        f"输出要求：用自然口语化的中文回复（一般 1～4 句话，不要输出多余的 Markdown 符号或长表格，方便音箱直接朗读）。\n\n"
+        f"用户语音指令：{user_text}"
+    )
+
+    saved_sid = _load_codex_voice_session()
+    attempts = [saved_sid, ""] if saved_sid else [""]
+
+    last_err = ""
+    for sid in attempts:
+        fd, tmp_out = tempfile.mkstemp(prefix="codex_voice_", suffix=".txt")
+        os.close(fd)
+        try:
+            if sid:
+                cmd = [
+                    codex_exe,
+                    "exec",
+                    "resume",
+                    sid,
+                    "--skip-git-repo-check",
+                    "--effort",
+                    effort,
+                    "-c",
+                    "mcp_servers={}",
+                    "-o",
+                    tmp_out,
+                    "-",
+                ]
+                send_text = f"你现在的称呼是白龙娘。{who_prefix}用户语音说：{user_text}\n（请用自然简洁的口语中文回复，方便音箱朗读，不要 Markdown 排版符号。）"
+            else:
+                cmd = [
+                    codex_exe,
+                    "exec",
+                    "--skip-git-repo-check",
+                    "-C",
+                    workdir,
+                    "--sandbox",
+                    "workspace-write",
+                    "--effort",
+                    effort,
+                    "-c",
+                    "mcp_servers={}",
+                    "-o",
+                    tmp_out,
+                    "-",
+                ]
+                send_text = framed_prompt
+
+            p = subprocess.run(
+                cmd,
+                input=send_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=workdir,
+                env=env,
+                timeout=240,
+                creationflags=0x08000000,
+            )
+            combined = (p.stdout or "") + "\n" + (p.stderr or "")
+            m_sid = re.search(r"session id:\s*([0-9a-fA-F\-]{8,})", combined)
+            if m_sid:
+                _save_codex_voice_session(m_sid.group(1).strip())
+
+            reply = ""
+            if os.path.isfile(tmp_out):
+                reply = Path(tmp_out).read_text(encoding="utf-8", errors="replace").strip()
+            if p.returncode == 0 and reply:
+                return reply
+            last_err = combined[-240:].strip()
+            if sid:
+                log(f"Codex resume failed ({sid}), retrying fresh session: {last_err}")
+                try:
+                    FANGYULONG_CODEX_SESSION_FILE.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                continue
+        finally:
+            try:
+                os.remove(tmp_out)
+            except Exception:
+                pass
+    raise RuntimeError(last_err or "Codex 调用失败")
+
+
 # ---------------- Local Multi-Speaker Voiceprint Store (CAM++ 192-d, v2) ----------------
 class VoiceprintStore:
-    """Stores L2-normalized speaker embeddings for multiple named whitelist members (e.g. 主人, 小明)."""
+    """Stores L2-normalized speaker embeddings for multiple named whitelist members (e.g. 主人, 猪猪)."""
 
     DEFAULT_NAME = "主人"
 
@@ -1318,18 +1528,20 @@ class VoiceprintStore:
             # while keeping a strong floor (>=0.38) that blocks TV/music/bystanders (~0.07-0.25).
             if has_wake:
                 if speech_sec < 0.95:
-                    eff_th = max(0.34, eff_th - 0.13)
+                    eff_th = max(0.36, eff_th - 0.11)
                 elif speech_sec < 1.35:
-                    eff_th = max(0.38, eff_th - 0.09)
+                    eff_th = max(0.40, eff_th - 0.08)
             elif in_active_mode:
-                eff_th = max(0.38, eff_th - 0.08)
+                # Tighter active-mode floor (0.46) blocks distant bystanders/TV (~0.35-0.45)
+                # while keeping generous headroom for owner voice (~0.54-0.68).
+                eff_th = max(0.46, eff_th - 0.03)
                 if speech_sec < 1.35:
-                    eff_th = max(0.36, eff_th - 0.03)
+                    eff_th = max(0.44, eff_th - 0.02)
             else:
                 if speech_sec < 0.95:
-                    eff_th = max(0.38, eff_th - 0.06)
+                    eff_th = max(0.40, eff_th - 0.05)
                 elif speech_sec < 1.30:
-                    eff_th = max(0.42, eff_th - 0.03)
+                    eff_th = max(0.44, eff_th - 0.03)
             return (best_score >= eff_th), best_score, eff_th, best_name
 
 
@@ -1767,7 +1979,15 @@ class ContinuousMicListener:
                                             self.on_speech_activity(len(utt_chunks) * 0.1)
 
                                         end_silence_chunks, max_utt_chunks = self.get_vad_params()
-                                        if quiet_count >= end_silence_chunks or len(utt_chunks) >= max_utt_chunks:
+                                        # Smart thinking-pause buffer: once the speaker is deep in a long
+                                        # brainstorming monologue (>=8s / >=25s), grant extra silence tolerance
+                                        # (+1.2s / +1.8s) so brief mid-thought pauses never cut them off!
+                                        utt_len = len(utt_chunks)
+                                        if utt_len >= 250:
+                                            end_silence_chunks += 18
+                                        elif utt_len >= 80:
+                                            end_silence_chunks += 12
+                                        if quiet_count >= end_silence_chunks or utt_len >= max_utt_chunks:
                                             trim_tail = max(0, quiet_count - 4)
                                             if trim_tail > 0 and len(utt_chunks) > trim_tail + 4:
                                                 payload = b"".join(utt_chunks[:-trim_tail])
@@ -1973,7 +2193,7 @@ class DualVoiceHubApp:
         self._in_flight_llm = False
         self._user_speaking = False
 
-        self.active_agent = "hakimi"
+        self.active_agent = "fangyulong" if os.environ.pop("VOICE_REOPEN_CODEX", "") == "1" else "hakimi"
         self.active_until = 0.0
         self.lock_agent = bool(self.state.get("lock_agent", False))
         self.talk_pace = str(self.state.get("talk_pace", "long") or "long")
@@ -1985,6 +2205,7 @@ class DualVoiceHubApp:
         self.active_window_sec = float(TALK_PACE_MAP[self.talk_pace][4])
         self.volume_scale = float(self.state.get("volume", 1.45))
         self.dsh_volume_scale = float(self.state.get("dsh_volume", 0.45))
+        self.codex_volume_scale = float(self.state.get("codex_volume", 0.45))
         self.vp_threshold = float(self.state.get("voiceprint_threshold", 0.50))
         self.route_mode = self.state.get("route_mode", "smart")
         if self.route_mode not in ("smart", "background", "agent"):
@@ -2002,7 +2223,7 @@ class DualVoiceHubApp:
         self._backdrop_cache: dict[tuple[str, str], ImageTk.PhotoImage] = {}
 
         self.root = tk.Tk()
-        self.root.title("哈基米 / 大肥鱼 语音中枢")
+        self.root.title("哈基米 / 大肥鱼 / 白龙娘 语音中枢")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.attributes("-alpha", 0.98)
@@ -2046,6 +2267,7 @@ class DualVoiceHubApp:
             "idle": None,
             "hakimi": (168, 85, 247, 245),
             "dafeiyu": (56, 189, 248, 245),
+            "fangyulong": (16, 185, 129, 245),
             "recording": (244, 63, 94, 245),
         }
         cards = [
@@ -2102,20 +2324,20 @@ class DualVoiceHubApp:
 
         # ---------- Row 1: Floating Starlight Header over Hero Anime Banner ----------
         self._title_bg_img = ImageTk.PhotoImage(
-            render_rounded_rect(134, 24, 12, fill=(14, 18, 38, 192), border=(196, 181, 253, 115), border_width=1, top_highlight=14)
+            render_rounded_rect(158, 24, 12, fill=(14, 18, 38, 192), border=(196, 181, 253, 115), border_width=1, top_highlight=14)
         )
         self.canvas.create_image(14, 9, image=self._title_bg_img, anchor="nw", tags=("drag_bg",))
         self.canvas.create_text(
-            81, 21, text="✦ 哈基米 × 大肥鱼", fill="#F8FAFC", font=("Microsoft YaHei UI", 8, "bold"), anchor="center", tags=("drag_bg",)
+            93, 21, text="✦ 哈基米·大肥鱼·白龙娘", fill="#F8FAFC", font=("Microsoft YaHei UI", 8, "bold"), anchor="center", tags=("drag_bg",)
         )
 
         # Translucent glowing status pill in header
         self._status_bg_img = ImageTk.PhotoImage(
-            render_rounded_rect(228, 24, 12, fill=(14, 18, 38, 192), border=(167, 139, 250, 95), border_width=1, top_highlight=12)
+            render_rounded_rect(206, 24, 12, fill=(14, 18, 38, 192), border=(167, 139, 250, 95), border_width=1, top_highlight=12)
         )
-        self.canvas.create_image(154, 9, image=self._status_bg_img, anchor="nw", tags=("drag_bg",))
+        self.canvas.create_image(176, 9, image=self._status_bg_img, anchor="nw", tags=("drag_bg",))
         self._status_txt_item = self.canvas.create_text(
-            165, 21, text="⏳ 启动 SenseVoice (74ms)...", fill="#FDE68A", font=("Microsoft YaHei UI", 8), anchor="w", tags=("drag_bg",)
+            186, 21, text="⏳ 启动 SenseVoice (74ms)...", fill="#FDE68A", font=("Microsoft YaHei UI", 8), anchor="w", tags=("drag_bg",)
         )
 
         # Theme switcher pill & Close button
@@ -2152,12 +2374,12 @@ class DualVoiceHubApp:
             top_highlight=10,
         )
 
-        # ---------- Row 2: Dual Anime Avatar Agent Switcher Cards ----------
+        # ---------- Row 2: Triple Anime Avatar Agent Switcher Cards ----------
         self.hakimi_card = AgentAvatarCard(
             self.canvas,
             14,
             132,
-            241,
+            158,
             54,
             avatar_path=ASSETS_DIR / "avatar_hakimi.png",
             title=f"哈基米 · {self._hakimi_spk_name()}",
@@ -2170,18 +2392,33 @@ class DualVoiceHubApp:
         )
         self.fish_card = AgentAvatarCard(
             self.canvas,
-            265,
+            181,
             132,
-            241,
+            158,
             54,
             avatar_path=ASSETS_DIR / "avatar_dafeiyu.png",
-            title="大肥鱼 · DeepSeek (S6)",
+            title="大肥鱼 · S6",
             subtitle=self._agent_card_subtitle("dafeiyu"),
             active_fill=(3, 105, 161, 232),
             active_grad_to=(14, 165, 233, 228),
             active_border=(125, 211, 252, 215),
             ring_active=(186, 230, 253, 255),
             command=lambda: self._switch_agent("dafeiyu"),
+        )
+        self.dragon_card = AgentAvatarCard(
+            self.canvas,
+            348,
+            132,
+            158,
+            54,
+            avatar_path=ASSETS_DIR / "avatar_fangyulong.png",
+            title="白龙娘 · Codex",
+            subtitle=self._agent_card_subtitle("fangyulong"),
+            active_fill=(5, 122, 85, 232),
+            active_grad_to=(16, 185, 129, 228),
+            active_border=(110, 231, 183, 215),
+            ring_active=(167, 243, 208, 255),
+            command=lambda: self._switch_agent("fangyulong"),
         )
 
         # ---------- Row 3: 3-Mode Segmented Glass Bar ----------
@@ -2249,7 +2486,7 @@ class DualVoiceHubApp:
             266,
             344,
             38,
-            text="🎤 喊「哈基米 / 大肥鱼」或按 Ctrl+·",
+            text="🎤 喊「哈基米/机器猫 · 大肥鱼/八股鱼 · 白龙娘/GPT」",
             command=self.toggle_recording,
             radius=13,
             fill=(79, 70, 229, 240),
@@ -2421,7 +2658,7 @@ class DualVoiceHubApp:
         vp_default = bool(self.state.get("voiceprint_enabled", False)) and self.voiceprint.has_profile()
         self.vp_enabled_var = tk.BooleanVar(value=vp_default)
 
-        self.wake_chip = GlassToggleChip(self.canvas, 24, 441, 88, 24, "双词唤醒", self.wake_enabled_var, self._on_wake_toggle)
+        self.wake_chip = GlassToggleChip(self.canvas, 24, 441, 88, 24, "三词唤醒", self.wake_enabled_var, self._on_wake_toggle)
         self.hakimi_tts_chip = GlassToggleChip(
             self.canvas, 118, 441, 88, 24, f"{self._hakimi_spk_name()}朗读", self.tts_enabled_var, self._save_opts
         )
@@ -2552,23 +2789,54 @@ class DualVoiceHubApp:
         short_map = {"ja": "日配", "zh": "中文", "en": "英配", "ko": "韩配", "auto": "自动"}
         return short_map.get(lang_code, lang_code)
 
+    def _agent_raw_voice(self, agent: str | None = None) -> str:
+        a = agent or self.active_agent
+        if a == "dafeiyu":
+            return str(self.state.get("dsh_voice", "claire"))
+        if a == "fangyulong":
+            return str(self.state.get("codex_voice", "vits2890:10031"))
+        return str(self.state.get("voice", "bella"))
+
+    def _agent_display_with_spk(self, agent: str | None = None) -> str:
+        a = agent or self.active_agent
+        if a == "dafeiyu":
+            return "大肥鱼(S6)"
+        if a == "fangyulong":
+            return f"白龙娘({self._codex_spk_name()})"
+        return f"哈基米({self._hakimi_spk_name()})"
+
     def _agent_card_subtitle(self, agent: str) -> str:
-        raw_v = self.state.get("dsh_voice", "claire") if agent == "dafeiyu" else self.state.get("voice", "bella")
-        v_short = self._short_voice_label(raw_v)
+        raw_v = self._agent_raw_voice(agent)
+        v_short = self._short_voice_label(raw_v).split("·")[0].split("/")[0].strip()[:5]
         l_short = self._short_lang_label(self._agent_dub_lang(agent))
         return f"{v_short} · {l_short}"
 
     def _refresh_agent_subtitles(self) -> None:
         if hasattr(self, "hakimi_card"):
             self.hakimi_card.set_labels(
-                title=f"哈基米 · {self._hakimi_spk_name()}",
+                title=f"哈基米·{self._hakimi_spk_name()}",
                 subtitle=self._agent_card_subtitle("hakimi"),
             )
         if hasattr(self, "fish_card"):
             self.fish_card.set_labels(
-                title="大肥鱼 · DeepSeek (S6)",
+                title="大肥鱼·S6",
                 subtitle=self._agent_card_subtitle("dafeiyu"),
             )
+        if hasattr(self, "dragon_card"):
+            self.dragon_card.set_labels(
+                title="白龙娘·Codex",
+                subtitle=self._agent_card_subtitle("fangyulong"),
+            )
+
+    def _codex_spk_name(self):
+        return self.state.get("codex_device_keyword") or "IN糖"
+
+    def _speaker_for(self, agent):
+        if agent == "fangyulong":
+            return self._codex_spk_name()
+        if agent == "dafeiyu":
+            return self.state.get("dsh_device_keyword", "S6")
+        return self._hakimi_spk_name()
 
     def _hakimi_spk_name(self) -> str:
         return str(self.state.get("device_keyword", "小爱") or "小爱").strip()
@@ -2617,14 +2885,11 @@ class DualVoiceHubApp:
                 text=text or "⚡ 极速识别中...",
             )
         else:
+            cur_name = AGENT_NAMES.get(self.active_agent, "哈基米")
             if self.lock_agent:
-                idle_txt = (
-                    "🔒 已锁大肥鱼 · 直接畅聊 (Ctrl+·手动)"
-                    if self.active_agent == "dafeiyu"
-                    else "🔒 已锁哈基米 · 直接畅聊 (Ctrl+·手动)"
-                )
+                idle_txt = f"🔒 已锁{cur_name} · 直接畅聊 (Ctrl+·手动)"
             else:
-                idle_txt = "🎤 喊「哈基米 / 大肥鱼」或按 Ctrl+·"
+                idle_txt = "🎤 喊「哈基米/机器猫 · 大肥鱼/八股鱼 · 白龙娘/GPT」"
             if self.active_agent == "dafeiyu":
                 self.talk_btn.set_style(
                     fill=(2, 132, 199, 240),
@@ -2632,6 +2897,16 @@ class DualVoiceHubApp:
                     grad_to=(37, 99, 235, 240),
                     hover_grad_to=(59, 130, 246, 250),
                     border=(125, 211, 252, 185),
+                    fg="#FFFFFF",
+                    text=text or idle_txt,
+                )
+            elif self.active_agent == "fangyulong":
+                self.talk_btn.set_style(
+                    fill=(5, 122, 85, 240),
+                    hover_fill=(16, 185, 129, 250),
+                    grad_to=(13, 148, 136, 240),
+                    hover_grad_to=(20, 184, 166, 250),
+                    border=(110, 231, 183, 185),
                     fg="#FFFFFF",
                     text=text or idle_txt,
                 )
@@ -2647,9 +2922,10 @@ class DualVoiceHubApp:
                 )
 
     def _refresh_agent_pills(self) -> None:
-        is_h = self.active_agent == "hakimi"
-        self.hakimi_card.set_active(is_h)
-        self.fish_card.set_active(not is_h)
+        self.hakimi_card.set_active(self.active_agent == "hakimi")
+        self.fish_card.set_active(self.active_agent == "dafeiyu")
+        if hasattr(self, "dragon_card"):
+            self.dragon_card.set_active(self.active_agent == "fangyulong")
         self._refresh_lock_ui()
         if not self.recording and not self.transcribing:
             self._set_talk_btn_state("idle")
@@ -2664,8 +2940,7 @@ class DualVoiceHubApp:
     def _refresh_lock_ui(self) -> None:
         if not hasattr(self, "lock_agent_btn"):
             return
-        cur_name = "大肥鱼" if self.active_agent == "dafeiyu" else "哈基米"
-        other_name = "哈基米" if self.active_agent == "dafeiyu" else "大肥鱼"
+        cur_name = AGENT_NAMES.get(self.active_agent, "哈基米")
         if self.lock_agent:
             if self.active_agent == "dafeiyu":
                 self.lock_agent_btn.set_style(
@@ -2675,7 +2950,17 @@ class DualVoiceHubApp:
                     hover_grad_to=(34, 211, 238, 248),
                     border=(165, 243, 252, 210),
                     fg="#FFFFFF",
-                    text=f"🔒 已锁{cur_name} · 提{other_name}不切",
+                    text=f"🔒 已锁{cur_name} · 提别人不切",
+                )
+            elif self.active_agent == "fangyulong":
+                self.lock_agent_btn.set_style(
+                    fill=(5, 122, 85, 238),
+                    hover_fill=(16, 185, 129, 250),
+                    grad_to=(13, 148, 136, 232),
+                    hover_grad_to=(20, 184, 166, 248),
+                    border=(167, 243, 208, 210),
+                    fg="#FFFFFF",
+                    text=f"🔒 已锁{cur_name} · 提别人不切",
                 )
             else:
                 self.lock_agent_btn.set_style(
@@ -2685,7 +2970,7 @@ class DualVoiceHubApp:
                     hover_grad_to=(217, 70, 239, 248),
                     border=(233, 213, 255, 210),
                     fg="#FFFFFF",
-                    text=f"🔒 已锁{cur_name} · 提{other_name}不切",
+                    text=f"🔒 已锁{cur_name} · 提别人不切",
                 )
         else:
             self.lock_agent_btn.set_style(
@@ -2735,16 +3020,16 @@ class DualVoiceHubApp:
         self._refresh_lock_ui()
         if not self.recording and not self.transcribing:
             self._set_talk_btn_state("idle")
-        cur_name = "大肥鱼" if self.active_agent == "dafeiyu" else "哈基米"
-        other_name = "哈基米" if self.active_agent == "dafeiyu" else "大肥鱼"
+        cur_name = AGENT_NAMES.get(self.active_agent, "哈基米")
+        color_map = {"hakimi": "#E9D5FF", "dafeiyu": "#7DD3FC", "fangyulong": "#6EE7B7"}
         if self.lock_agent:
             self._extend_active_window()
             self._set_rim_state(self.active_agent)
-            self._set_status(f"🔒 已锁{cur_name} · 持续聆听", "#E9D5FF" if self.active_agent == "hakimi" else "#7DD3FC")
-            self._set_preview(f"🔒 已锁定{cur_name}：随便提「{other_name}」也不会切换，且持续听你讲！", "#E9D5FF")
+            self._set_status(f"🔒 已锁{cur_name} · 持续聆听", color_map.get(self.active_agent, "#E9D5FF"))
+            self._set_preview(f"🔒 已锁定{cur_name}：随便提其他伙伴也不会切换，且持续听你讲！", "#E9D5FF")
         else:
             self._set_status("🔓 已解锁 · 喊名自动切", "#CBD5E1")
-            self._set_preview("🔓 已恢复自动切换：喊「哈基米」或「大肥鱼」即可切换对象", "#94A3B8")
+            self._set_preview("🔓 已恢复自动切换：喊「哈基米 / 大肥鱼 / 白龙娘」即可切换对象", "#94A3B8")
 
     def _cycle_talk_pace(self) -> None:
         keys = [p[0] for p in TALK_PACE_PRESETS]
@@ -2806,8 +3091,8 @@ class DualVoiceHubApp:
         if self._is_active_chat_window() or self.lock_agent:
             self._extend_active_window()
             sec_i = max(1, int(elapsed_sec))
-            who = "大肥鱼" if self.active_agent == "dafeiyu" else "哈基米"
-            color = "#38BDF8" if self.active_agent == "dafeiyu" else "#DDD6FE"
+            who = AGENT_NAMES.get(self.active_agent, "哈基米")
+            color = {"dafeiyu": "#38BDF8", "fangyulong": "#34D399"}.get(self.active_agent, "#DDD6FE")
             self.root.after(0, lambda w=who, s=sec_i, c=color: self._set_status(f"🎙️ {w}听你讲 ({s}s)", c))
 
     def _refresh_mode_buttons(self) -> None:
@@ -2830,7 +3115,7 @@ class DualVoiceHubApp:
                 )
 
     def _sync_voice_dropdown(self) -> None:
-        raw_v = self.state.get("dsh_voice", "claire") if self.active_agent == "dafeiyu" else self.state.get("voice", "bella")
+        raw_v = self._agent_raw_voice(self.active_agent)
         code = resolve_voice(raw_v)
         disp = VOICE_CHOICES[0][0]
         matched = False
@@ -2855,11 +3140,13 @@ class DualVoiceHubApp:
         norm_code = resolve_voice(code)
         if target_agent == "dafeiyu":
             self.state["dsh_voice"] = norm_code
+        elif target_agent == "fangyulong":
+            self.state["codex_voice"] = norm_code
         else:
             self.state["voice"] = norm_code
         save_state(self.state)
         self.root.after(0, self._sync_voice_dropdown)
-        who = "大肥鱼(S6)" if target_agent == "dafeiyu" else f"哈基米({self._hakimi_spk_name()})"
+        who = self._agent_display_with_spk(target_agent)
         sid = parse_vits2890_speaker(norm_code)
         disp = f"#{sid} {get_vits2890_speaker_name(sid).split('（')[0]}" if sid is not None else norm_code
         self.root.after(0, lambda: self._set_status(f"🎵 {who}音色已设为 {disp}", "#7DD3FC"))
@@ -2872,7 +3159,7 @@ class DualVoiceHubApp:
 
     def _agent_dub_lang(self, agent: str | None = None) -> str:
         a = agent or self.active_agent
-        return resolve_dub_lang(self.state, is_s6=(a == "dafeiyu"))
+        return resolve_dub_lang(self.state, is_s6=(a == "dafeiyu"), agent=a)
 
     def _sync_lang_dropdown(self) -> None:
         if not hasattr(self, "lang_var"):
@@ -2894,16 +3181,19 @@ class DualVoiceHubApp:
         if target_agent == "dafeiyu":
             self.state["dsh_dub_lang"] = code
             self.state["dsh_vits2890_ja_dub"] = (code == "ja")
+        elif target_agent == "fangyulong":
+            self.state["codex_dub_lang"] = code
+            self.state["codex_vits2890_ja_dub"] = (code == "ja")
         else:
             self.state["dub_lang"] = code
             self.state["vits2890_ja_dub"] = (code == "ja")
         save_state(self.state)
         self.root.after(0, self._sync_lang_dropdown)
-        who = "大肥鱼(S6)" if target_agent == "dafeiyu" else f"哈基米({self._hakimi_spk_name()})"
+        who = self._agent_display_with_spk(target_agent)
         lbl_disp = next((l for l, c in DUB_LANG_CHOICES if c == code), code)
         self.root.after(0, lambda: self._set_status(f"🌐 {who}语种已切为 {lbl_disp}", "#38BDF8"))
         if refresh_acks:
-            cur_v = self.state.get("dsh_voice", "claire") if target_agent == "dafeiyu" else self.state.get("voice", "bella")
+            cur_v = self._agent_raw_voice(target_agent)
             threading.Thread(target=self._rebuild_ack_wavs, args=(target_agent, resolve_voice(cur_v)), daemon=True).start()
 
     def _on_lang_selected_val(self, chosen_lbl: str) -> None:
@@ -2923,11 +3213,12 @@ class DualVoiceHubApp:
     def _rebuild_ack_wavs(self, agent: str, voice_code: str) -> None:
         """Regenerate cached wake/agent ack WAVs asynchronously so instant responses match the new voice & language."""
         try:
-            pairs = (
-                [(FISH_ACK_WAV, "大肥鱼在呢，你说！"), (FISH_AGENT_ACK_WAV, "收到，转给大肥鱼代理去干活！")]
-                if agent == "dafeiyu"
-                else [(WAKE_ACK_WAV, "在呢，你说！"), (HAKIMI_AGENT_ACK_WAV, "好嘞，直接交给桌面代理动手处理！")]
-            )
+            if agent == "dafeiyu":
+                pairs = [(FISH_ACK_WAV, "大肥鱼在呢，你说！"), (FISH_AGENT_ACK_WAV, "收到，转给大肥鱼代理去干活！")]
+            elif agent == "fangyulong":
+                pairs = [(DRAGON_ACK_WAV, "白龙娘在呢，请讲！"), (DRAGON_AGENT_ACK_WAV, "收到，白龙娘马上动手处理！")]
+            else:
+                pairs = [(WAKE_ACK_WAV, "在呢，你说！"), (HAKIMI_AGENT_ACK_WAV, "好嘞，直接交给桌面代理动手处理！")]
             dub_lang = self._agent_dub_lang(agent)
             for wav_p, txt in pairs:
                 tmp_p = wav_p.with_suffix(".tmp.wav")
@@ -2963,7 +3254,7 @@ class DualVoiceHubApp:
 
         win = tk.Toplevel(self.root)
         self._vits_picker_win = win
-        who = "大肥鱼 (S6)" if self.active_agent == "dafeiyu" else f"哈基米 ({self._hakimi_spk_name()})"
+        who = self._agent_display_with_spk(self.active_agent)
         win.title(f"🎭 2890人角色语音包 · 为 {who} 选音色")
         tcfg = THEMES.get(self.ui_theme, THEMES["starlight"])
         dlg_bg = tcfg["dialog_bg"]
@@ -3110,7 +3401,11 @@ class DualVoiceHubApp:
 
         dub_row = tk.Frame(body, bg=dlg_bg)
         dub_row.pack(fill="x", pady=(0, 5))
-        who_txt = "大肥鱼 → S6" if self.active_agent == "dafeiyu" else f"哈基米 → {self._hakimi_spk_name()}"
+        who_txt = (
+            "大肥鱼 → S6"
+            if self.active_agent == "dafeiyu"
+            else (f"白龙娘 → {self._codex_spk_name()}" if self.active_agent == "fangyulong" else f"哈基米 → {self._hakimi_spk_name()}")
+        )
         tk.Label(
             dub_row,
             text=f"🎬 对话输出语种 ({who_txt}，屏幕始终显示中文字幕):",
@@ -3145,7 +3440,7 @@ class DualVoiceHubApp:
 
         picker_lang_cb.bind("<<ComboboxSelected>>", on_picker_lang_change)
 
-        spk_hint = "S6" if self.active_agent == "dafeiyu" else self._hakimi_spk_name()
+        spk_hint = self._speaker_for(self.active_agent)
         status_lbl = tk.Label(body, text=f"双击角色或点「🔊 试听音色」即可在 {spk_hint} 试听当前台词！", bg=dlg_bg, fg="#A7F3D0", font=("Microsoft YaHei UI", 8), anchor="w")
         status_lbl.pack(fill="x", pady=(0, 8))
 
@@ -3181,8 +3476,8 @@ class DualVoiceHubApp:
             target_agent = self.active_agent
 
             def _run():
-                dev_kw = self.state.get("dsh_device_keyword", "S6") if target_agent == "dafeiyu" else self.state.get("device_keyword", "IN糖")
-                vol = self.dsh_volume_scale if target_agent == "dafeiyu" else self.volume_scale
+                dev_kw = self._speaker_for(target_agent)
+                vol = self._current_volume(target_agent)
                 try:
                     subprocess.run(
                         [
@@ -3289,7 +3584,11 @@ class DualVoiceHubApp:
 
     def _current_volume(self, agent: str | None = None) -> float:
         a = agent or self.active_agent
-        return self.dsh_volume_scale if a == "dafeiyu" else self.volume_scale
+        if a == "dafeiyu":
+            return self.dsh_volume_scale
+        if a == "fangyulong":
+            return self.codex_volume_scale
+        return self.volume_scale
 
     def _refresh_volume_label(self) -> None:
         if hasattr(self, "canvas") and hasattr(self, "_vol_txt_item"):
@@ -3301,12 +3600,15 @@ class DualVoiceHubApp:
         if a == "dafeiyu":
             self.dsh_volume_scale = clamped
             self.state["dsh_volume"] = clamped
+        elif a == "fangyulong":
+            self.codex_volume_scale = clamped
+            self.state["codex_volume"] = clamped
         else:
             self.volume_scale = clamped
             self.state["volume"] = clamped
         save_state(self.state)
         self.root.after(0, self._refresh_volume_label)
-        who = "大肥鱼(S6)" if a == "dafeiyu" else f"哈基米({self._hakimi_spk_name()})"
+        who = self._agent_display_with_spk(a)
         self.root.after(0, lambda: self._set_status(f"🔊 {who}音量已设为 {int(round(clamped * 100))}%", "#EBCB8B"))
         return clamped
 
@@ -3417,6 +3719,9 @@ class DualVoiceHubApp:
                     if self.active_agent == "hakimi":
                         self._set_rim_state("hakimi")
                         self._set_status("🔒 锁哈基米 · 持续聆听", "#DDD6FE")
+                    elif self.active_agent == "fangyulong":
+                        self._set_rim_state("fangyulong")
+                        self._set_status("🔒 锁白龙娘 · 持续聆听", "#6EE7B7")
                     else:
                         self._set_rim_state("dafeiyu")
                         self._set_status("🔒 锁大肥鱼 · 持续聆听", "#7DD3FC")
@@ -3426,6 +3731,9 @@ class DualVoiceHubApp:
                         if self.active_agent == "hakimi":
                             self._set_rim_state("hakimi")
                             self._set_status(f"🐱 哈基米听着呢 ({int(math.ceil(rem))}s)", "#C4B5FD")
+                        elif self.active_agent == "fangyulong":
+                            self._set_rim_state("fangyulong")
+                            self._set_status(f"🐉 白龙娘听着呢 ({int(math.ceil(rem))}s)", "#34D399")
                         else:
                             self._set_rim_state("dafeiyu")
                             self._set_status(f"🐟 大肥鱼听着呢·S6 ({int(math.ceil(rem))}s)", "#38BDF8")
@@ -3436,16 +3744,21 @@ class DualVoiceHubApp:
 
     def _idle_status_text(self) -> str:
         if self.lock_agent:
-            return "🔒 锁大肥鱼 · 持续聆听" if self.active_agent == "dafeiyu" else "🔒 锁哈基米 · 持续聆听"
+            cur_name = AGENT_NAMES.get(self.active_agent, "哈基米")
+            return f"🔒 锁{cur_name} · 持续聆听"
         if self.vp_enabled_var.get() and self.voiceprint.has_profile():
             return "⚡ 就绪 · 🛡️ 声纹护盾已开启"
         if self.wake_enabled_var.get():
-            return "⚡ 就绪 · 喊哈基米或大肥鱼"
+            return "⚡ 就绪 · 喊哈基米/大肥鱼/白龙娘"
         return "⚡ 就绪 · 按 Ctrl+· 说话"
 
     def _init_engines(self) -> None:
         # Warm up local 2890-character GPU TTS server in background if selected
-        if is_vits2890_voice(self.state.get("voice", "")) or is_vits2890_voice(self.state.get("dsh_voice", "")):
+        if (
+            is_vits2890_voice(self.state.get("voice", ""))
+            or is_vits2890_voice(self.state.get("dsh_voice", ""))
+            or is_vits2890_voice(self.state.get("codex_voice", ""))
+        ):
             threading.Thread(target=ensure_vits2890_server, kwargs={"timeout": 35.0}, daemon=True).start()
         ok_asr = self.asr.start()
         self.uia.start()
@@ -3526,6 +3839,7 @@ class DualVoiceHubApp:
         self.state["route_mode"] = self.route_mode
         self.state["volume"] = self.volume_scale
         self.state["dsh_volume"] = self.dsh_volume_scale
+        self.state["codex_volume"] = self.codex_volume_scale
         self.state["voiceprint_enabled"] = bool(self.vp_enabled_var.get()) if hasattr(self, "vp_enabled_var") else False
         self.state["voiceprint_threshold"] = self.vp_threshold
         self.state["lock_agent"] = bool(self.lock_agent)
@@ -3594,8 +3908,8 @@ class DualVoiceHubApp:
             stop_speaking(ch)
             ch_stop_flag.unlink(missing_ok=True)
             STOP_FLAG.unlink(missing_ok=True)
-            dev_kw = self.state.get("dsh_device_keyword", "S6") if agent == "dafeiyu" else self.state.get("device_keyword", "IN糖")
-            vol = self.dsh_volume_scale if agent == "dafeiyu" else self.volume_scale
+            dev_kw = self._speaker_for(agent)
+            vol = self._current_volume(agent)
             dev_id, _ = find_output_device(dev_kw)
             if dev_id is not None and wav_path.exists():
                 play_wav_to_device(str(wav_path), dev_id, volume_scale=vol, stop_flag=ch_stop_flag)
@@ -3616,6 +3930,13 @@ class DualVoiceHubApp:
             voice = resolve_voice(self.state.get("voice", "bella"))
             vol = self.volume_scale
             label = f"🔊 哈基米正通过 {self._hakimi_spk_name()} 回答..."
+        elif agent == "fangyulong":
+            if not force and not self.tts_enabled_var.get():
+                return
+            dev_kw = self._codex_spk_name()
+            voice = resolve_voice(self.state.get("codex_voice", "vits2890:10031"))
+            vol = self.codex_volume_scale
+            label = f"🔊 白龙娘正通过 {self._codex_spk_name()} 回答..."
         else:
             if not force and not self.dsh_s6_tts_var.get():
                 return
@@ -3662,7 +3983,7 @@ class DualVoiceHubApp:
         if not q:
             return False
 
-        # Trigger voiceprint enrollment dialog (optionally with a named member, e.g. '再建一个声纹存为小明')
+        # Trigger voiceprint enrollment dialog (optionally with a named member, e.g. '再建一个声纹存为猪猪')
         if ENROLL_VOICEPRINT_RE.search(q) and len(q) <= 26:
             target_n = extract_enroll_target_name(q) or None
             self.root.after(0, lambda tn=target_n: self.open_voiceprint_dialog(auto_speak_guide=True, target_name=tn))
@@ -3891,6 +4212,8 @@ class DualVoiceHubApp:
             if is_bare:
                 if wake_agent == "dafeiyu":
                     self.root.after(0, lambda t=who_tag: self._set_preview(f"🐟 {t}大肥鱼已唤醒 (S6)，请直接说...", "#38BDF8"))
+                elif wake_agent == "fangyulong":
+                    self.root.after(0, lambda t=who_tag, sp=self._codex_spk_name(): self._set_preview(f"🐉 {t}白龙娘已唤醒 ({sp})，请直接说...", "#34D399"))
                 else:
                     self.root.after(0, lambda t=who_tag, sp=self._hakimi_spk_name(): self._set_preview(f"🐱 {t}哈基米已唤醒 ({sp})，请直接说...", "#C4B5FD"))
                 threading.Thread(target=self._ack_then_listen, args=(wake_agent, gen), daemon=True).start()
@@ -3916,8 +4239,9 @@ class DualVoiceHubApp:
                 self._save_opts()
                 self.root.after(0, self._refresh_lock_ui)
                 self.root.after(0, lambda: self._set_talk_btn_state("idle"))
-            self.root.after(0, lambda: self._set_preview("😴 已回到待命，喊「哈基米」或「大肥鱼」随时唤醒", "#94A3B8"))
-            bye = "好嘞，有事随时喊大肥鱼！" if cur == "dafeiyu" else "好嘞，有事随时喊哈基米！"
+            self.root.after(0, lambda: self._set_preview("😴 已回到待命，喊「哈基米 / 大肥鱼 / 白龙娘」随时唤醒", "#94A3B8"))
+            bye_name = AGENT_NAMES.get(cur, "哈基米")
+            bye = f"好嘞，有事随时喊{bye_name}！"
             threading.Thread(target=lambda: self._speak_blocking(bye, agent=cur), daemon=True).start()
             return
 
@@ -4015,7 +4339,7 @@ class DualVoiceHubApp:
                 return
             nm = new_name_var.get().strip()
             if not nm:
-                msg_lbl.configure(text="⚠️ 请先在输入框填写新成员名字（比如：小明）", fg="#EBCB8B")
+                msg_lbl.configure(text="⚠️ 请先在输入框填写新成员名字（比如：猪猪）", fg="#EBCB8B")
                 return
             created = self.voiceprint.ensure_profile(nm)
             new_name_var.set("")
@@ -4383,8 +4707,12 @@ class DualVoiceHubApp:
             ).start()
 
     def _ack_then_listen(self, agent: str, gen: int) -> None:
-        wav = FISH_ACK_WAV if agent == "dafeiyu" else WAKE_ACK_WAV
-        fb = "大肥鱼在呢，你说！" if agent == "dafeiyu" else "在呢，你说！"
+        if agent == "dafeiyu":
+            wav, fb = FISH_ACK_WAV, "大肥鱼在呢，你说！"
+        elif agent == "fangyulong":
+            wav, fb = DRAGON_ACK_WAV, "白龙娘在呢，请讲！"
+        else:
+            wav, fb = WAKE_ACK_WAV, "在呢，你说！"
         self._play_cached_wav(wav, agent, fb)
         if self._is_current_gen(gen):
             self._extend_active_window()
@@ -4395,19 +4723,19 @@ class DualVoiceHubApp:
     def _run_dispatch(self, agent: str, text: str, gen: int, speaker_name: str = "") -> None:
         self._in_flight_llm = True
         try:
-            who = "大肥鱼" if agent == "dafeiyu" else "哈基米"
+            who = AGENT_NAMES.get(agent, "哈基米")
             sender = speaker_name if speaker_name else "你"
             short = text if len(text) <= 26 else text[:25] + "…"
             self.root.after(0, lambda s=f"{sender} → {who}: {short}": self._set_preview(s, "#F1F5F9"))
 
             # Route Mode 1: Always direct to desktop Agent
             if self.route_mode == "agent":
-                self._escalate_to_desktop_agent(agent, text, gen, announce=False)
+                self._escalate_to_desktop_agent(agent, text, gen, announce=False, speaker_name=speaker_name)
                 return
 
             # Route Mode 2: Smart mode — check explicit operation trigger first (0ms latency!)
             if self.route_mode == "smart" and needs_explicit_agent(text):
-                self._escalate_to_desktop_agent(agent, text, gen, announce=True)
+                self._escalate_to_desktop_agent(agent, text, gen, announce=True, speaker_name=speaker_name)
                 return
 
             # Fast conversational chat (~0.9s via DeepSeek fast brain)
@@ -4422,16 +4750,20 @@ class DualVoiceHubApp:
             if agent_task:
                 # AI fast-chat brain determined this requires real Agent tool execution!
                 log(f"Smart escalation [{agent}] -> task={agent_task!r}")
-                self._escalate_to_desktop_agent(agent, agent_task, gen, announce=True)
+                self._escalate_to_desktop_agent(agent, agent_task, gen, announce=True, speaker_name=speaker_name)
                 return
 
             if reply:
-                mem_file = DAFEIYU_MEMORY_FILE if agent == "dafeiyu" else HAKIMI_MEMORY_FILE
+                mem_file = (
+                    DAFEIYU_MEMORY_FILE
+                    if agent == "dafeiyu"
+                    else (FANGYULONG_MEMORY_FILE if agent == "fangyulong" else HAKIMI_MEMORY_FILE)
+                )
                 append_memory(mem_file, text, reply)
                 short_r = reply.replace("\n", " ")
                 short_r = short_r if len(short_r) <= 28 else short_r[:27] + "…"
-                tag = "大肥鱼(S6)" if agent == "dafeiyu" else f"哈基米({self._hakimi_spk_name()})"
-                color = "#38BDF8" if agent == "dafeiyu" else "#4ADE80"
+                tag = self._agent_display_with_spk(agent)
+                color = {"dafeiyu": "#38BDF8", "fangyulong": "#34D399"}.get(agent, "#4ADE80")
                 self.root.after(0, lambda s=f"{tag}: {short_r}", c=color: self._set_preview(s, c))
                 self._speak_blocking(reply, agent=agent)
                 if self._is_current_gen(gen):
@@ -4444,11 +4776,47 @@ class DualVoiceHubApp:
             if self._is_current_gen(gen):
                 self._in_flight_llm = False
 
-    def _escalate_to_desktop_agent(self, agent: str, task_text: str, gen: int, announce: bool = True) -> None:
+    def _escalate_to_codex_agent(self, task_text: str, gen: int, announce: bool = True, speaker_name: str = "") -> None:
+        """Directly dispatch voice request to real OpenAI Codex CLI (白龙娘) asynchronously and speak the reply."""
+        self.root.after(0, lambda: self._set_status("🐉 直连 白龙娘 (Codex)...", "#34D399"))
+        if announce:
+            threading.Thread(
+                target=lambda: self._play_cached_wav(DRAGON_AGENT_ACK_WAV, "fangyulong", "收到，白龙娘马上动手处理！"),
+                daemon=True,
+            ).start()
+
+        short = task_text if len(task_text) <= 24 else task_text[:23] + "…"
+        self.root.after(0, lambda s=f"🐉 已发给 白龙娘(Codex): {short}": self._set_preview(s, "#6EE7B7"))
+        if self._is_current_gen(gen):
+            self._extend_active_window()
+
+        def _bg_codex() -> None:
+            try:
+                reply = run_codex_voice_turn(task_text, speaker_name=speaker_name, effort="medium")
+                if reply and self._is_current_gen(gen):
+                    append_memory(FANGYULONG_MEMORY_FILE, task_text, reply)
+                    short_r = reply.replace("\n", " ")
+                    short_r = short_r if len(short_r) <= 28 else short_r[:27] + "…"
+                    self.root.after(0, lambda s=f"🐉 白龙娘(Codex): {short_r}": self._set_preview(s, "#34D399"))
+                    self._speak_blocking(reply, agent="fangyulong")
+                    if self._is_current_gen(gen):
+                        self._extend_active_window()
+            except Exception as e:
+                log(f"Codex voice agent error: {e}")
+                if self._is_current_gen(gen):
+                    self.root.after(0, lambda: self._set_status("⚠️ 白龙娘 Codex 调用失败", "#F87171"))
+                    self._speak_blocking("白龙娘这边连接 Codex 出了一点小问题，请稍后再试一次。", agent="fangyulong", force=True)
+
+        threading.Thread(target=_bg_codex, daemon=True).start()
+
+    def _escalate_to_desktop_agent(self, agent: str, task_text: str, gen: int, announce: bool = True, speaker_name: str = "") -> None:
         """
         Directly focus the real desktop Agent composer via UIA (no manual clicking!),
-        paste & send task_text while preserving clipboard.
+        paste & send task_text while preserving clipboard. For 白龙娘, dispatches directly to Codex CLI.
         """
+        if agent == "fangyulong":
+            self._escalate_to_codex_agent(task_text, gen, announce=announce, speaker_name=speaker_name)
+            return
         target = "dsh" if agent == "dafeiyu" else "antigravity"
         app_label = "DeepSeek Harness" if agent == "dafeiyu" else "Antigravity"
         self.root.after(0, lambda: self._set_status(f"🤖 直连 {app_label} Agent...", "#F59E0B"))
@@ -4527,6 +4895,8 @@ class DualVoiceHubApp:
             bar_w = int((self._meter_w - 2) * max(0.0, min(1.0, level)))
             if self.active_agent == "dafeiyu":
                 color = "#38BDF8" if level < 0.72 else "#FBBF24"
+            elif self.active_agent == "fangyulong":
+                color = "#34D399" if level < 0.72 else "#FBBF24"
             else:
                 color = "#A78BFA" if level < 0.72 else "#FBBF24"
             self.canvas.coords(
@@ -4551,13 +4921,10 @@ class DualVoiceHubApp:
         agent = self.active_agent
         dub_code = self._agent_dub_lang(agent)
         dub_lbl = next((l for l, c in DUB_LANG_CHOICES if c == dub_code), dub_code)
-        label = (
-            f"🔊 试音 S6 ({dub_lbl})..."
-            if agent == "dafeiyu"
-            else f"🔊 试音 {self._hakimi_spk_name()} ({dub_lbl})..."
-        )
-        self._set_status(label, "#88C0D0")
-        test_txt = "大肥鱼试音，这个声音和语种怎么样？" if agent == "dafeiyu" else "哈基米试音，这个声音和语种怎么样？"
+        spk_lbl = self._speaker_for(agent)
+        self._set_status(f"🔊 试音 {spk_lbl} ({dub_lbl})...", "#88C0D0")
+        who = AGENT_NAMES.get(agent, "哈基米")
+        test_txt = f"{who}试音，这个声音和语种怎么样？"
         threading.Thread(
             target=lambda t=test_txt, a=agent: self._speak_blocking(t, agent=a, force=True),
             daemon=True,
@@ -4581,7 +4948,7 @@ class DualVoiceHubApp:
         self._next_req_gen()
         self.recording = True
         set_user_speaking_flag(True)
-        who = "大肥鱼(S6)" if self.active_agent == "dafeiyu" else f"哈基米({self._hakimi_spk_name()})"
+        who = self._agent_display_with_spk(self.active_agent)
         self._set_talk_btn_state("recording", f"⏹️ 正在听你对{who}说... (再按发送)")
         self._set_status("🔴 手动录音中...", "#FDA4AF")
 
